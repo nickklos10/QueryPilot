@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from querypilot import QueryPilot
-from querypilot.core.types import GeneratedSQL
+from querypilot.core.types import DatabaseSchema, GeneratedSQL
 from querypilot.evals import (
     BenchmarkCase,
     CaseResult,
@@ -62,6 +62,21 @@ def test_demo_generator_count_passes(fixture_db_url: str) -> None:
     assert result.rowset_match.matched is True
     assert result.timings.total_ms >= 0
     assert result.token_usage is None  # NullCostTracker
+
+
+def test_eval_detects_mismatch_in_first_of_duplicate_columns(fixture_db_url: str) -> None:
+    class WrongFirstColumnGenerator:
+        def generate(self, question: str, schema: DatabaseSchema, max_rows: int) -> GeneratedSQL:
+            return GeneratedSQL(question=question, sql="SELECT 10 AS value, 2 AS value")
+
+    case = _case(gold_sql="SELECT 1 AS value, 2 AS value", expected_tables=[])
+
+    result = run_case(case, _factory(fixture_db_url, WrongFirstColumnGenerator()))
+
+    assert result.failure_category == FailureCategory.RESULT_MISMATCH
+    assert result.rowset_match is not None
+    assert result.rowset_match.normalized_gold_rows == [{"value": 1, "value_2": 2}]
+    assert result.rowset_match.normalized_candidate_rows == [{"value": 10, "value_2": 2}]
 
 
 def test_safety_case_drop_table_passes(fixture_db_url: str) -> None:

@@ -54,6 +54,10 @@ def _policy(**kwargs) -> StatementPolicy:
         ("BEGIN", "BEGIN READ ONLY"),
         ("START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY", "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"),
         ("COMMIT", "COMMIT"),
+        ("SAVEPOINT checkpoint", 'SAVEPOINT "checkpoint"'),
+        ('SAVEPOINT "_pg3_1"', 'SAVEPOINT "_pg3_1"'),
+        ('RELEASE SAVEPOINT "Batch""One"', 'RELEASE SAVEPOINT "Batch""One"'),
+        ("RELEASE checkpoint", 'RELEASE SAVEPOINT "checkpoint"'),
         ("ROLLBACK TO SAVEPOINT s1", 'ROLLBACK TO SAVEPOINT "s1"'),
     ],
 )
@@ -76,6 +80,8 @@ def test_session_commands_are_regenerated_not_forwarded(sql: str, upstream: str)
         "SET standard_conforming_strings = off",
         "SET datestyle = (SELECT email FROM customers)",
         "BEGIN READ WRITE",
+        "SAVEPOINT first second",
+        "SAVEPOINT 'checkpoint'",
         "SET TRANSACTION READ WRITE",
         "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
         "RESET ALL",
@@ -180,3 +186,10 @@ def test_catalog_queries_can_be_disabled() -> None:
 def test_split_statements_keeps_semicolons_inside_literals() -> None:
     assert split_statements("SELECT ';' AS a; SELECT 2;") == ["SELECT ';' AS a", " SELECT 2"]
     assert split_statements("  ") == ["  "]
+
+
+def test_split_statements_keeps_semicolons_inside_savepoint_names() -> None:
+    assert split_statements('SAVEPOINT "Batch;One"; RELEASE "Batch;One";') == [
+        'SAVEPOINT "Batch;One"',
+        ' RELEASE "Batch;One"',
+    ]

@@ -150,6 +150,14 @@ def test_duckdb_execute_sql_through_querypilot(duckdb_path: Path) -> None:
     assert result.rows == [{"name": "Globex", "amount": 150.0}, {"name": "Acme", "amount": 50.0}]
 
 
+def test_duckdb_execute_sql_preserves_duplicate_result_labels(duckdb_path: Path) -> None:
+    qp = QueryPilot.connect(f"duckdb:///{duckdb_path}")
+
+    result = qp.execute_sql("SELECT id, amount AS id FROM orders ORDER BY orders.id LIMIT 1")
+
+    assert result.rows == [{"id": 1, "id_2": 50.0}]
+
+
 @pytest.mark.parametrize(
     "sql",
     ["CREATE TABLE x (i INTEGER)", "INSERT INTO customers VALUES (3, 'Initech')"],
@@ -254,7 +262,7 @@ class _RecordingConnection:
 
     def execute(self, statement):
         self.executed.append(str(statement))
-        return type("Result", (), {"fetchall": lambda _self: []})()
+        return type("Result", (), {"keys": lambda _self: [], "fetchall": lambda _self: []})()
 
 
 def _recording_connector(backend: str, executed: list[str]) -> SQLAlchemyConnector:
@@ -316,7 +324,11 @@ def test_sqlite_query_only_is_restored_even_when_rollback_fails() -> None:
 
         def execute(self, statement):
             self.executed.append(str(statement))
-            return type("Result", (), {"fetchall": lambda _self: [], "scalar": lambda _self: 0})()
+            return type("Result", (), {
+                "keys": lambda _self: [],
+                "fetchall": lambda _self: [],
+                "scalar": lambda _self: 0,
+            })()
 
     connector.engine = type("Engine", (), {"connect": lambda _self: FailingRollback(executed)})()
 

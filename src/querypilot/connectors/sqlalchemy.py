@@ -82,7 +82,7 @@ class SQLAlchemyConnector(BaseConnector):
                     conn.execute(text(statement))
                 with self._timeout(conn):
                     result = conn.execute(text(sql))
-                    rows = [dict(row._mapping) for row in result.fetchall()]
+                    rows = self.rows_to_dicts(list(result.keys()), result.fetchall())
             finally:
                 try:
                     transaction.rollback()

@@ -64,6 +64,25 @@ def test_list_tables_hides_blocked_and_unlisted_tables(demo_db_url: str) -> None
     assert [table["name"] for table in allowed_result["tables"]] == ["invoices"]
 
 
+def test_run_sql_preserves_duplicate_labels_and_masks_by_position(demo_db_url: str) -> None:
+    qp = QueryPilot.connect(
+        demo_db_url,
+        access_policy=AccessPolicy(
+            masking_rules={"invoices": {"revenue": MaskingRule(mode="redact")}},
+        ),
+    )
+    sql = (
+        "SELECT c.revenue, i.revenue, c.id AS revenue_2, i.id AS revenue "
+        "FROM customers c JOIN invoices i ON i.customer_id = c.id WHERE i.id = 2"
+    )
+
+    result = qp.handle_tool_call("run_sql", {"sql": sql})
+
+    assert result["ok"] is True
+    assert result["columns"] == ["revenue", "revenue_3", "revenue_2", "revenue_4"]
+    assert result["rows"] == [[120000, "[REDACTED]", 1, 2]]
+
+
 def test_describe_table_hides_policy_columns_and_masked_samples(demo_db_url: str) -> None:
     qp = QueryPilot.connect(
         demo_db_url,
