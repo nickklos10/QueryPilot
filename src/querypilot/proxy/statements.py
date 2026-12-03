@@ -14,15 +14,28 @@ closed instead of reaching the database unchecked.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.postgres import Postgres
 from sqlglot.tokens import Token, TokenType
 
 from querypilot.core.config import QueryPilotConfig
 from querypilot.core.types import DatabaseSchema, ValidationResult
 from querypilot.validation.feedback import public_errors
 from querypilot.validation.validator import SQLValidator
+
+
+class _ProxyTokenizer(Postgres.Tokenizer):
+    # SQLGlot treats these as opaque commands. The proxy needs individual
+    # tokens to validate the savepoint name and rebuild the statement.
+    KEYWORDS: ClassVar[dict[str, TokenType]] = {
+        **Postgres.Tokenizer.KEYWORDS,
+        "SAVEPOINT": TokenType.VAR,
+        "RELEASE": TokenType.VAR,
+    }
+
 
 # Settings a client may change; each is session formatting, none affects what data
 # a query can reach. search_path is left out on purpose: it would let a client point
@@ -212,7 +225,7 @@ class StatementPolicy:
 
     def classify(self, sql: str) -> Statement:
         try:
-            tokens = sqlglot.tokenize(sql, read="postgres")
+            tokens = _ProxyTokenizer(dialect="postgres").tokenize(sql)
         except sqlglot.errors.SqlglotError as exc:
             return _reject(sql, "42601", f"SQL parse error: {exc}")
         tokens = [token for token in tokens if token.token_type != TokenType.SEMICOLON]
@@ -338,7 +351,7 @@ def _function_qualifier(function: exp.Func) -> str | None:
 def split_statements(sql: str) -> list[str]:
     """Split a simple-query string on top-level semicolons, keeping each statement's text."""
     try:
-        tokens = sqlglot.tokenize(sql, read="postgres")
+        tokens = _ProxyTokenizer(dialect="postgres").tokenize(sql)
     except sqlglot.errors.SqlglotError:
         # classify() reports the parse error for the whole string.
         return [sql]
