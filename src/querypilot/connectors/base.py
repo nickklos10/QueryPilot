@@ -21,4 +21,24 @@ class BaseConnector(ABC):
 
     @staticmethod
     def rows_to_dicts(keys: Sequence[str], rows: Sequence[Sequence[object]]) -> list[dict]:
+        """Keep every column by position, suffixing duplicate labels in result order."""
+        reserved = set(keys)
+        if len(reserved) != len(keys):
+            unique_keys: list[str] = []
+            next_suffix: dict[str, int] = {}
+            for key in keys:
+                if key not in next_suffix:
+                    next_suffix[key] = 2
+                    unique_keys.append(key)
+                    continue
+
+                suffix = next_suffix[key]
+                label = f"{key}_{suffix}"
+                while label in reserved:
+                    suffix += 1
+                    label = f"{key}_{suffix}"
+                reserved.add(label)
+                next_suffix[key] = suffix + 1
+                unique_keys.append(label)
+            keys = unique_keys
         return [dict(zip(keys, row, strict=False)) for row in rows]

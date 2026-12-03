@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text
 
 from querypilot.audit import AuditMetadata, InMemoryAuditSink
+from querypilot.connectors.base import BaseConnector
 from querypilot.core.client import QueryPilot
 from querypilot.core.types import ValidationResult
 from querypilot.evals.compare import RowsetMatch, compare_rows
@@ -413,7 +414,7 @@ def _execute_gold(database_url: str, sql: str) -> list[dict]:
     try:
         with engine.connect() as conn:
             result = conn.execute(text(sql))
-            return [dict(row._mapping) for row in result.fetchall()]
+            return BaseConnector.rows_to_dicts(list(result.keys()), result.fetchall())
     finally:
         engine.dispose()
 

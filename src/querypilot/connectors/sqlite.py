@@ -40,7 +40,7 @@ class SQLiteConnector(BaseConnector):
                 1000,
             )
             result = conn.execute(text(sql))
-            rows = [dict(row._mapping) for row in result.fetchall()]
+            rows = self.rows_to_dicts(list(result.keys()), result.fetchall())
         return rows, len(rows)
 
 

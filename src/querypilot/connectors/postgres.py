@@ -43,7 +43,7 @@ class PostgresConnector(BaseConnector):
             )
             timeout_result.close()
             query_result = conn.execute(text(sql))
-            rows = [dict(row._mapping) for row in query_result.fetchall()]
+            rows = self.rows_to_dicts(list(query_result.keys()), query_result.fetchall())
         return rows, len(rows)
 
 
