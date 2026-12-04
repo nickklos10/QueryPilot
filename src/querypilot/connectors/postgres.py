@@ -7,6 +7,7 @@ from sqlalchemy.engine import URL, Engine
 
 from querypilot.connectors.base import BaseConnector
 from querypilot.connectors.sqlalchemy import build_engine
+from querypilot.core.limits import MAX_RESULT_BYTES
 from querypilot.core.types import DatabaseSchema
 
 
@@ -42,8 +43,9 @@ class PostgresConnector(BaseConnector):
                 text(f"SET LOCAL statement_timeout = {self.timeout_seconds * 1000}")
             )
             timeout_result.close()
-            query_result = conn.execute(text(sql))
-            rows = self.rows_to_dicts(list(query_result.keys()), query_result.fetchall())
+            streaming = conn.execution_options(yield_per=1)
+            with streaming.execute(text(sql)) as result:
+                rows = self.rows_to_dicts(list(result.keys()), result, max_bytes=MAX_RESULT_BYTES)
         return rows, len(rows)
 
 

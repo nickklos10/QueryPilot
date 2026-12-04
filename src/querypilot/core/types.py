@@ -9,6 +9,7 @@ class ColumnSchema(BaseModel):
     nullable: bool = True
     primary_key: bool = False
     comment: str | None = None
+    comment_is_trusted: bool = Field(default=False, exclude=True)
     # A few distinct stored values, shown to the model so it filters on real literals.
     sample_values: list[str] = Field(default_factory=list)
     # True when sample_values lists every value the column holds (a small enum).
@@ -26,6 +27,7 @@ class TableSchema(BaseModel):
     columns: list[ColumnSchema] = Field(default_factory=list)
     schema_name: str | None = None
     comment: str | None = None
+    comment_is_trusted: bool = Field(default=False, exclude=True)
     foreign_keys: list[ForeignKey] = Field(default_factory=list)
     is_view: bool = False
 

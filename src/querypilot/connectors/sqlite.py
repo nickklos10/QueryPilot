@@ -7,6 +7,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 
 from querypilot.connectors.base import BaseConnector
+from querypilot.core.limits import MAX_RESULT_BYTES
 from querypilot.core.types import DatabaseSchema
 
 
@@ -39,8 +40,11 @@ class SQLiteConnector(BaseConnector):
                 _timeout_handler(self.timeout_seconds),
                 1000,
             )
-            result = conn.execute(text(sql))
-            rows = self.rows_to_dicts(list(result.keys()), result.fetchall())
+            try:
+                with conn.execute(text(sql)) as result:
+                    rows = self.rows_to_dicts(list(result.keys()), result, max_bytes=MAX_RESULT_BYTES)
+            finally:
+                conn.connection.set_progress_handler(None, 0)
         return rows, len(rows)
 
 

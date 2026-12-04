@@ -174,6 +174,7 @@ def test_run_sql_returns_compact_rows(demo_db_url: str) -> None:
         "rows": [["Acme Corp", 120000], ["Globex", 95000], ["Initech", 40000]],
         "row_count": 3,
         "truncated": False,
+        "data_is_untrusted": True,
         "warnings": [],
     }
     assert result["sql"].endswith("LIMIT 100")

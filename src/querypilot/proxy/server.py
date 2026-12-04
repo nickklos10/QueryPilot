@@ -68,6 +68,12 @@ from querypilot.audit import (
     QueryAuditRecord,
 )
 from querypilot.core.config import QueryPilotConfig
+from querypilot.core.limits import (
+    MAX_RESULT_BYTES,
+    MAX_SQL_BYTES,
+    InputSizeLimitError,
+    require_size,
+)
 from querypilot.core.network import loopback_host
 from querypilot.proxy.statements import (
     SETTABLE,
@@ -87,6 +93,10 @@ from querypilot.validation.feedback import redact_values, repair_hints
 
 logger = logging.getLogger("querypilot.proxy")
 
+_MAX_PROTOCOL_BUFFER_BYTES = 1024 * 1024
+_MAX_PREPARED_STATEMENTS = 64
+_MAX_PORTALS = 16
+_MAX_PROTOCOL_NAME_BYTES = 256
 _TEXT_OID = 25
 _UTF8_NAMES = {"utf8", "utf-8", "unicode"}
 
@@ -253,6 +263,8 @@ class _Portal:
     result_format: int
     rows: list[list[bytes | None]] | None = None
     position: int = 0
+    row_bytes: int = 0
+    bind_bytes: int = 0
     tag: str = ""
     masks: list[str | None] = field(default_factory=list)
 
@@ -317,6 +329,9 @@ class _Session:
                 self.sock.settimeout(remaining)
             data = self.sock.recv(65536)
             if not data:
+                return
+            if self.decoder.buffered + len(data) > _MAX_PROTOCOL_BUFFER_BYTES:
+                self._fatal("54000", "Proxy protocol buffer limit exceeded.")
                 return
             self.decoder.feed(data)
 
@@ -448,6 +463,14 @@ class _Session:
     # Simple query protocol
 
     def _on_query(self, message: Query) -> None:
+        try:
+            require_size(message.query_string, MAX_SQL_BYTES, "SQL")
+        except InputSizeLimitError as exc:
+            self._client_failed()
+            self._end_implicit()
+            self._send_error("54000", str(exc))
+            self._send(ReadyForQuery(status=self._status()))
+            return
         for text in split_statements(message.query_string):
             statement = self.policy.classify(text)
             if statement.kind == "empty":
@@ -490,6 +513,7 @@ class _Session:
     def _on_parse(self, message: Parse) -> None:
         if message.statement and message.statement in self.statements:
             raise _ClientError("42P05", f'prepared statement "{message.statement}" already exists')
+        self._check_capacity(message.statement, self.statements, _MAX_PREPARED_STATEMENTS, "prepared statements")
         statement = self.policy.classify(message.query)
         if statement.kind == "rejected":
             self._audit(statement, error=statement.message)
@@ -504,6 +528,14 @@ class _Session:
             raise _ClientError("26000", f'prepared statement "{message.statement}" does not exist')
         if message.portal and message.portal in self.portals:
             raise _ClientError("42P03", f'cursor "{message.portal}" already exists')
+        self._check_capacity(message.portal, self.portals, _MAX_PORTALS, "portals")
+        bind_bytes = sum(8 + (len(value) if value is not None else 0) for value in message.param_values)
+        bind_bytes += 8 * len(message.param_formats)
+        if bind_bytes + sum(
+            portal.bind_bytes for name, portal in self.portals.items() if name != message.portal
+        ) > _MAX_PROTOCOL_BUFFER_BYTES:
+            self._client_failed()
+            raise _ClientError("54000", "Retained parameter data exceeds the proxy session limit.")
         formats = set(message.result_formats)
         if len(formats) > 1:
             raise _ClientError("0A000", "Mixed per-column result formats are not supported by the QueryPilot proxy.")
@@ -514,9 +546,18 @@ class _Session:
             params=list(message.param_values),
             param_formats=list(message.param_formats),
             result_format=formats.pop() if formats else 0,
+            bind_bytes=bind_bytes,
             masks=prepared.statement.output_masks,
         )
         self._send(BindComplete())
+
+    def _check_capacity(self, name: str, state: dict, limit: int, kind: str) -> None:
+        if name not in state and len(state) >= limit:
+            self._client_failed()
+            raise _ClientError("54000", f"Too many retained {kind} in this proxy session.")
+        if len(name.encode()) > _MAX_PROTOCOL_NAME_BYTES:
+            self._client_failed()
+            raise _ClientError("54000", f"The name for {kind} exceeds the proxy limit.")
 
     def _on_describe(self, message: Describe) -> None:
         if message.kind == "S":
@@ -571,6 +612,10 @@ class _Session:
                     param_formats=portal.param_formats,
                     result_format=portal.result_format,
                 )
+                if result and result.row_bytes + sum(
+                    other.row_bytes for other in self.portals.values()
+                ) > MAX_RESULT_BYTES:
+                    raise _ClientError("54000", "Retained results exceed the proxy session limit.")
             except _ClientError as exc:
                 self._audit(statement, error=exc.message)
                 self._client_failed()
@@ -582,6 +627,10 @@ class _Session:
                 self.skip_until_sync = True
                 return
             portal.rows = result.rows if result is not None else []
+            portal.row_bytes = result.row_bytes if result is not None else 0
+            portal.params.clear()
+            portal.param_formats.clear()
+            portal.bind_bytes = 0
             self._audit(statement, executed=True, result=result, started=started)
 
         limit = message.max_rows if message.max_rows > 0 else len(portal.rows)
@@ -591,6 +640,9 @@ class _Session:
         if portal.position < len(portal.rows):
             self._send(PortalSuspended())
         else:
+            portal.rows.clear()
+            portal.position = 0
+            portal.row_bytes = 0
             self._send(CommandComplete(tag=portal.tag))
 
     def _on_close(self, message: Close) -> None:

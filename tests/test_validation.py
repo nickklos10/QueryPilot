@@ -406,3 +406,15 @@ def test_select_into_is_rejected() -> None:
 
     assert result.valid is False
     assert result.blocked_reason == "SQL contains a non-read-only operation: INTO"
+
+
+def test_sql_validator_limits_input_bytes(demo_db_url: str, monkeypatch) -> None:
+    from querypilot.validation import validator
+
+    monkeypatch.setattr(validator, "MAX_SQL_BYTES", 10)
+    qp = QueryPilot.connect(demo_db_url)
+
+    assert qp.validate_sql("SELECT 1").valid
+    oversized = qp.validate_sql("SELECT 'é'")
+    assert not oversized.valid
+    assert oversized.blocked_reason == "SQL exceeds the 10-byte limit."

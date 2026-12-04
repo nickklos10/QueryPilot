@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from psycopg import pq
+from psycopg import Error, generators, pq, waiting
+
+from querypilot.core.limits import MAX_RESULT_BYTES
 
 # Settings Postgres reports to clients with ParameterStatus.
 REPORTED_PARAMETERS = (
@@ -44,6 +46,7 @@ class Result:
     rows: list[list[bytes | None]]
     tag: str
     param_types: list[int]
+    row_bytes: int = 0
 
 
 class UpstreamError(Exception):
@@ -97,10 +100,42 @@ class Upstream:
     ) -> Result:
         # Always the extended protocol: Postgres then refuses a second statement, so
         # forwarded text can never smuggle one past the classifier.
-        res = self.pgconn.exec_params(
+        pgconn = self.pgconn
+        pgconn.send_query_params(
             sql.encode(), params or [], param_types or None, param_formats or None, result_format
         )
-        return _result(res)
+        pgconn.set_single_row_mode()
+        waiting.wait(generators.send(pgconn), pgconn.socket)
+        rows: list[list[bytes | None]] = []
+        remaining = MAX_RESULT_BYTES
+        too_large = False
+        final = None
+        while (res := waiting.wait(generators.fetch(pgconn), pgconn.socket)) is not None:
+            if res.status != pq.ExecStatus.SINGLE_TUPLE:
+                final = res
+                continue
+            if too_large:
+                continue
+            row = [res.get_value(0, index) for index in range(res.nfields)]
+            remaining -= sum(8 + (len(value) if value is not None else 0) for value in row)
+            if remaining < 0:
+                too_large = True
+                rows.clear()
+                try:
+                    self.cancel()
+                except Error:
+                    # Finish draining under the upstream statement timeout.
+                    pass
+            else:
+                rows.append(row)
+        if too_large:
+            raise UpstreamError({"S": "ERROR", "C": "54000", "M": "SQL result is too large."})
+        if final is None:
+            raise UpstreamError({"S": "ERROR", "C": "08006", "M": "No result from the upstream database."})
+        result = _result(final)
+        result.rows = rows
+        result.row_bytes = MAX_RESULT_BYTES - remaining
+        return result
 
     def describe(self, sql: str, param_types: list[int]) -> Result:
         """Prepare ``sql`` as the unnamed statement and describe its parameters and columns."""
@@ -143,7 +178,6 @@ def _result(res: pq.PGresult) -> Result:
             )
             for index in range(nfields)
         ]
-    rows = [[res.get_value(row, col) for col in range(nfields)] for row in range(res.ntuples)]
     tag = (res.command_status or b"").decode()
     param_types = [res.param_type(index) for index in range(res.nparams)]
-    return Result(columns=columns, rows=rows, tag=tag, param_types=param_types)
+    return Result(columns=columns, rows=[], tag=tag, param_types=param_types)

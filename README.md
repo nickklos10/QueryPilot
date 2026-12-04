@@ -33,7 +33,7 @@ querypilot ask --db sqlite:///querypilot-demo.db "Which customers have the highe
 
 `ask` uses OpenAI or Anthropic when `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is set (`--generator openai-compatible` covers Ollama, vLLM and LM Studio). Without a key it falls back to an offline demo generator.
 
-For your own database, `querypilot init --db postgresql://analyst@db.internal/prod` writes a `querypilot.yaml` that holds the connection, business hints, column descriptions and access policy. Every command, the MCP server and `QueryPilot.from_config()` read it, so you can drop `--db` from then on.
+For your own database, `querypilot init --db postgresql://analyst@db.internal/prod` writes a `querypilot.yaml` that holds the connection, business hints, column descriptions and access policy. Every command, the MCP server and `QueryPilot.from_config()` read it, so you can drop `--db` from then on. For a URL with a password or connection options, generated project configs reference `${QUERYPILOT_DATABASE_URL}`. Set that variable through the CLI or MCP host environment.
 
 In Python:
 
@@ -153,7 +153,7 @@ With `--guard`, a PreToolUse hook validates each query against schemas cached fr
 
 When QueryPilot writes the SQL itself (`ask`, `ask_database`, evals), it uses the techniques with the largest measured gains in the text-to-SQL literature. The sources and numbers are in [docs/research/developer-needs.md](docs/research/developer-needs.md).
 
-- **Grounded schema.** The prompt shows each table as compact DDL with primary keys, foreign-key join paths, and comments. Sampling real values is opt-in. Set `sample_values: 3` in `querypilot.yaml`, or pass `sample_values=3` to `QueryPilot.connect`, after reviewing which database values can be shared with your model and tool clients. Sampling excludes blocked, masked, and row-filtered columns.
+- **Grounded schema.** The prompt shows each table as compact DDL with primary keys, foreign-key join paths, and descriptions you configure. Sampling real values is opt-in. Set `sample_values: 3` in `querypilot.yaml`, or pass `sample_values=3` to `QueryPilot.connect`, after reviewing which database values can be shared with your model and tool clients. Sampling excludes blocked or masked columns and row-filtered tables. Treat returned values and database descriptions as untrusted data in downstream agents.
 - **Your business rules.** Pass `hints=` and `descriptions=` to `connect()`, or set them in `querypilot.yaml`, for definitions such as "revenue means paid invoices only".
 - **Pruning only when needed.** Below `schema_token_budget` (default 6000 tokens) the full schema is sent. Above it, QueryPilot sends the relevant tables plus the foreign-key bridge tables that join them.
 - **A repair loop that converges.** Validation errors get "did you mean" hints. Database errors are cleaned before they go back to the model. An empty result triggers one gentle review. Up to 3 attempts by default.
@@ -527,9 +527,14 @@ Endpoints:
 - `POST /generate-sql`
 - `POST /validate-sql`
 - `POST /execute-sql`
+
 Set `QUERYPILOT_API_TOKEN` to require a bearer token on the query and schema endpoints. The health endpoint stays available for readiness checks. The CLI binds to loopback, so use an authenticated HTTPS gateway for remote access.
 
 Set a separate `QUERYPILOT_ADMIN_TOKEN` to enable `GET /audit/recent`. Add `--eval-suite path/to/suite.yaml` to enable `POST /evals/run`. Both routes require the administrator bearer token. The eval endpoint accepts an empty request and runs the configured suite against separate, existing SQLite fixture files. Keep the suite and fixtures under administrator control.
+
+Public query responses omit policy internals and return caller SQL when a private row filter is applied. Use the audit ID to look up executed SQL and validation diagnostics through the admin endpoint.
+
+HTTP request bodies are capped at 512 KiB, SQL at 64 KiB, and questions at 8 KiB. Built-in connectors enforce a 2 MiB result budget while collecting rows. Driver buffering varies. Each QueryPilot instance allows four concurrent generation calls and 120 per minute, including repairs.
 
 Example:
 
@@ -624,8 +629,8 @@ What this does:
 - rejects SQL that selects blocked columns
 - rejects SQL outside an allowlist when `allowed_columns` is configured
 - injects required row filters such as `tenant_id = 42`
-- masks configured result columns after execution
-- records the applied access policy in validation, result, answer, and audit metadata
+- permits masked columns as direct projections and masks them before returning rows
+- records applied policy in the Python SDK results and in the audit trail
 
 The server and MCP runtimes can also receive access policy JSON:
 

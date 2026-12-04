@@ -10,6 +10,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+
 from querypilot.access import AccessPolicy
 from querypilot.project import (
     GeneratorSettings,
@@ -187,12 +190,12 @@ def run_init(args: argparse.Namespace) -> int:
         try:
             qp = QueryPilot.connect(args.database_url, dialect=args.dialect)
             tables = [table.name for table in qp.get_schema().tables]
-        except Exception as exc:  # noqa: BLE001 - init should still write a config
-            print(f"Warning: could not introspect the database: {exc}", file=sys.stderr)
+        except Exception:  # noqa: BLE001 - connection errors can include credentials
+            print("Warning: could not introspect the database.", file=sys.stderr)
     target.write_text(render_config_template(args.database_url, tables))
     print(f"Wrote {target}. Every querypilot command in this directory now reads it.")
-    if args.database_url and "@" in args.database_url:
-        print("Tip: replace credentials in database_url with ${ENV_VAR} references before committing.")
+    if args.database_url and _private_database_url(args.database_url):
+        print("Set QUERYPILOT_DATABASE_URL in the environment before using this config.")
     return 0
 
 
@@ -201,6 +204,11 @@ def run_mcp_config(args: argparse.Namespace) -> int:
     env = _mcp_env(args.database_url, getattr(args, "config", None))
     if args.generator:
         env["QUERYPILOT_GENERATOR"] = args.generator
+    if args.database_url and _private_database_url(args.database_url):
+        print(
+            "Set QUERYPILOT_DATABASE_URL in the MCP host environment before launching the server.",
+            file=sys.stderr,
+        )
     print(render_mcp_config(args.client, command, command_args, env))
     if args.runner == "uvx" and not shutil.which("uvx"):
         print(
@@ -225,13 +233,18 @@ def _mcp_env(database_url: str | None, config: str | None) -> dict[str, str]:
         config_path = config_path.resolve()
         env["QUERYPILOT_CONFIG"] = str(config_path)
     if database_url:
-        env["QUERYPILOT_DATABASE_URL"] = _absolute_sqlite_url(database_url)
+        if not _private_database_url(database_url):
+            env["QUERYPILOT_DATABASE_URL"] = _absolute_sqlite_url(database_url)
     elif config_path is None:
         env["QUERYPILOT_DATABASE_URL"] = "sqlite:///path/to/your.db"
     else:
         # A relative SQLite path in the config is relative to the config's directory.
         configured = _configured_database_url(config_path)
-        absolute = configured and _absolute_sqlite_url(configured, base=config_path.parent)
+        absolute = (
+            _absolute_sqlite_url(configured, base=config_path.parent)
+            if configured and not _private_database_url(configured)
+            else None
+        )
         if absolute and absolute != configured:
             env["QUERYPILOT_DATABASE_URL"] = absolute
     return env
@@ -244,7 +257,28 @@ def _configured_database_url(path: Path) -> str | None:
         return None
 
 
+def _private_database_url(value: str) -> bool:
+    try:
+        url = make_url(value)
+    except (ArgumentError, ValueError):
+        return True
+    # Providers can carry tokens in URL options or provider-specific paths.
+    # Only serialize the reviewed credential-free URL forms.
+    backend = url.get_backend_name()
+    common_backends = {"sqlite", "postgresql", "postgres", "mysql", "mariadb", "duckdb"}
+    return (
+        url.password is not None
+        or bool(url.query)
+        or backend not in common_backends
+        or (backend == "duckdb" and bool(url.database) and url.database.startswith(("md:", "motherduck:")))
+    )
+
+
 def render_mcp_config(client: str, command: str, command_args: list[str], env: dict[str, str]) -> str:
+    env = {
+        key: value for key, value in env.items()
+        if key != "QUERYPILOT_DATABASE_URL" or not _private_database_url(value)
+    }
     if client == "claude-code":
         env_flags = " ".join(f"--env {key}={shlex.quote(value)}" for key, value in env.items())
         launch = " ".join(shlex.quote(part) for part in [command, *command_args])
@@ -256,6 +290,8 @@ def render_mcp_config(client: str, command: str, command_args: list[str], env: d
 
 
 def render_config_template(database_url: str | None, tables: list[str]) -> str:
+    if database_url and _private_database_url(database_url):
+        database_url = None
     lines = [
         "# QueryPilot project config. The querypilot CLI, `querypilot mcp`, `querypilot serve`",
         "# and QueryPilot.from_config() read this file. ${VAR} values come from the environment.",
@@ -269,7 +305,7 @@ def render_config_template(database_url: str | None, tables: list[str]) -> str:
         "# Plain-language descriptions keyed by table or table.column. Blank entries are ignored.",
         "descriptions:",
     ]
-    lines.extend(f"  {table}: \"\"" for table in tables)
+    lines.extend(f'  {json.dumps(table)}: ""' for table in tables)
     if not tables:
         lines[-1] = "descriptions: {}"
     lines.extend(

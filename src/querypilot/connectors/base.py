@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from sys import getsizeof
 
+from querypilot.core.limits import ResultSizeLimitError
 from querypilot.core.types import DatabaseSchema
 
 
@@ -20,8 +22,10 @@ class BaseConnector(ABC):
         raise NotImplementedError
 
     @staticmethod
-    def rows_to_dicts(keys: Sequence[str], rows: Sequence[Sequence[object]]) -> list[dict]:
-        """Keep every column by position, suffixing duplicate labels in result order."""
+    def rows_to_dicts(
+        keys: Sequence[str], rows: Iterable[Sequence[object]], *, max_bytes: int | None = None
+    ) -> list[dict]:
+        """Keep every column by position, optionally bounding retained result memory."""
         reserved = set(keys)
         if len(reserved) != len(keys):
             unique_keys: list[str] = []
@@ -41,4 +45,36 @@ class BaseConnector(ABC):
                 next_suffix[key] = suffix + 1
                 unique_keys.append(label)
             keys = unique_keys
-        return [dict(zip(keys, row, strict=False)) for row in rows]
+        if max_bytes is None:
+            return [dict(zip(keys, row, strict=False)) for row in rows]
+
+        collected: list[dict] = []
+        remaining = _check_size(keys, max_bytes)
+        for row in rows:
+            mapped = dict(zip(keys, row, strict=False))
+            remaining = _check_size(mapped, remaining)
+            collected.append(mapped)
+        return collected
+
+
+def _check_size(value: object, remaining: int) -> int:
+    """Count common DB values, including nested arrays, JSON and binary payloads."""
+    stack = [iter((value,))]
+    while stack:
+        child = next(stack[-1], _END)
+        if child is _END:
+            stack.pop()
+            continue
+        remaining -= getsizeof(child)
+        if isinstance(child, memoryview):
+            remaining -= child.nbytes
+        if remaining < 0:
+            raise ResultSizeLimitError("SQL result is too large. Select fewer rows or columns.")
+        if isinstance(child, dict):
+            stack.extend((iter(child.values()), iter(child.keys())))
+        elif isinstance(child, (list, tuple)):
+            stack.append(iter(child))
+    return remaining
+
+
+_END = object()
