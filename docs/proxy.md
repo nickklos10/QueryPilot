@@ -41,7 +41,8 @@ The proxy sits in front of databases that agents can reach with prompt-injected 
 - A parse failure, an analysis failure, or a mask that cannot be computed means rejection, never pass-through.
 - Read-only is enforced three times: by the classifier, by the explicit `READ ONLY` transaction, and by the session default. A bypass would have to defeat all three.
 - Startup parameters such as `options=-c …` are ignored, and only allowlisted formatting settings are applied. The client never chooses the upstream user, database or credentials. The proxy owns them, so an agent never holds the real database password.
-- Off loopback, the proxy refuses to start without a password.
+- The proxy binds to loopback. Route remote clients through an authenticated, encrypted tunnel.
+- The default limits are 64 simultaneous connections, 10 seconds for the client handshake, and 300 seconds of socket inactivity after authentication. Set `--max-connections`, `--handshake-timeout-seconds`, or `--idle-timeout-seconds` to tune them.
 
 ## Protocol coverage
 

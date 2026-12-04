@@ -9,6 +9,7 @@ from querypilot.adapters.toolkit import (
     QueryPilotTool,
     QueryPilotToolkit,
 )
+from querypilot.core.network import loopback_host
 from querypilot.integrations.functions import tool_function
 
 
@@ -60,12 +61,10 @@ def run_mcp_server(server: Any, transport: str = "stdio", *, host: str | None = 
     if transport == "stdio":
         server.run(transport="stdio")
         return
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = {"host": loopback_host(host if host is not None else "127.0.0.1")}
     http_runner = getattr(server, "run_streamable_http_async", None)
     if transport == "streamable-http" and http_runner is not None and _accepts(http_runner, "stateless_http"):
         options.update(stateless_http=True, json_response=True)
-    if host is not None:
-        options["host"] = host
     if port is not None:
         options["port"] = port
     if options and not _accepts(server.run, "host"):

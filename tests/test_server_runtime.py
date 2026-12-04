@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import sqlite3
+from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
 
 from querypilot.access import AccessPolicy
+from querypilot.evals.suite import BenchmarkCase, BenchmarkSuite
 from querypilot.server.app import create_app
 
 
@@ -41,36 +46,55 @@ def test_server_returns_400_for_unsafe_execution(demo_db_url: str) -> None:
     assert "SQL validation failed" in response.json()["detail"]
 
 
-def test_server_eval_endpoint(demo_db_url: str) -> None:
-    app = create_app(database_url=demo_db_url, dialect="sqlite")
-    client = TestClient(app)
-
-    response = client.post(
-        "/evals/run",
-        json={
-            "cases": [
-                {
-                    "id": "count_customers",
-                    "question": "Count of customers",
-                    "gold_sql": "SELECT COUNT(*) AS count FROM customers",
-                    "expected_tables": ["customers"],
-                    "fixture_db": demo_db_url,
-                    "tags": ["smoke"],
-                },
-                {
-                    "id": "blocks_drop",
-                    "sql": "DROP TABLE customers",
-                    "should_pass": False,
-                    "expected_failure_kind": "validation",
-                    "fixture_db": demo_db_url,
-                },
-            ]
-        },
+def test_server_eval_endpoint_uses_admin_configured_fixture(demo_db_url: str, tmp_path: Path) -> None:
+    fixture = tmp_path / "eval.db"
+    with sqlite3.connect(fixture) as conn:
+        conn.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO customers VALUES (1)")
+    suite = BenchmarkSuite(
+        name="smoke",
+        fixture_db=f"sqlite:///{fixture}",
+        cases=[BenchmarkCase(
+            id="count_customers",
+            question="Count of customers",
+            gold_sql="SELECT COUNT(*) AS count FROM customers",
+        )],
     )
+    app = create_app(database_url=demo_db_url, admin_token="test-admin", eval_suite=suite)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-admin"}
+
+    assert client.post("/evals/run").status_code == 401
+    assert client.post("/evals/run", headers=headers, json={"cases": []}).status_code == 422
+    response = client.post("/evals/run", headers=headers)
 
     assert response.status_code == 200
-    assert response.json()["total"] == 2
-    assert response.json()["passed"] == 2
+    assert response.json()["total"] == response.json()["passed"] == 1
+    assert response.json()["case_results"][0]["rowset_match"]["normalized_gold_rows"] == [{"count": 1}]
+
+
+def test_server_eval_requires_admin_and_local_fixture(demo_db_url: str) -> None:
+    suite = BenchmarkSuite(name="smoke", fixture_db="sqlite:///:memory:", cases=[
+        BenchmarkCase(id="count", question="Count of customers"),
+    ])
+    with pytest.raises(ValueError, match="administrator token"):
+        create_app(database_url=demo_db_url, eval_suite=suite)
+    with pytest.raises(ValueError, match="SQLite fixture files"):
+        create_app(database_url=demo_db_url, admin_token="test-admin", eval_suite=suite)
+    same_db_suite = suite.model_copy(update={"fixture_db": demo_db_url})
+    with pytest.raises(ValueError, match="separate from the serving database"):
+        create_app(database_url=demo_db_url, admin_token="test-admin", eval_suite=same_db_suite)
+
+
+def test_server_requires_configured_tokens_and_hides_disabled_admin_routes(demo_db_url: str) -> None:
+    client = TestClient(create_app(database_url=demo_db_url, api_token="test-reader"))
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/schema").status_code == 401
+    assert client.get("/schema", headers={"Authorization": "Bearer invalid"}).status_code == 401
+    assert client.get("/schema", headers={"Authorization": "Bearer test-reader"}).status_code == 200
+    assert client.get("/audit/recent").status_code == 404
+    assert client.post("/evals/run").status_code == 404
 
 
 def test_create_app_accepts_existing_querypilot(demo_db_url: str) -> None:
@@ -87,11 +111,12 @@ def test_create_app_accepts_existing_querypilot(demo_db_url: str) -> None:
 
 
 def test_server_propagates_audit_metadata_and_lists_recent_records(demo_db_url: str) -> None:
-    app = create_app(database_url=demo_db_url, dialect="sqlite")
+    app = create_app(database_url=demo_db_url, dialect="sqlite", api_token="test-reader", admin_token="test-admin")
     client = TestClient(app)
 
     response = client.post(
         "/execute-sql",
+        headers={"Authorization": "Bearer test-reader"},
         json={
             "sql": "SELECT customer_name FROM customers LIMIT 1",
             "metadata": {
@@ -102,7 +127,10 @@ def test_server_propagates_audit_metadata_and_lists_recent_records(demo_db_url: 
             },
         },
     )
-    recent = client.get("/audit/recent")
+    assert client.get("/audit/recent", headers={"Authorization": "Bearer test-reader"}).status_code == 401
+    headers = {"Authorization": "Bearer test-admin"}
+    assert client.get("/audit/recent?limit=1001", headers=headers).status_code == 422
+    recent = client.get("/audit/recent", headers=headers)
 
     assert response.status_code == 200
     assert response.json()["audit_id"] is not None

@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import ipaddress
 import logging
+import math
 import secrets
 import socket
 import socketserver
@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Self
 from uuid import uuid4
 
+from psycopg.conninfo import make_conninfo
 from pygwire import ConnectionPhase, FrontendMessageDecoder, PygwireError
 from pygwire.constants import StartupRequestCode, TransactionStatus
 from pygwire.messages import (
@@ -67,6 +68,7 @@ from querypilot.audit import (
     QueryAuditRecord,
 )
 from querypilot.core.config import QueryPilotConfig
+from querypilot.core.network import loopback_host
 from querypilot.proxy.statements import (
     SETTABLE,
     Statement,
@@ -93,8 +95,8 @@ class QueryPilotProxy:
     """Listen for Postgres clients and forward their policy-checked SQL to ``upstream_url``.
 
     ``config`` carries the same policies as the SDK (access policy, allowed and
-    blocked tables, ``max_rows``, ``timeout_seconds``, ``schemas``). Listening on
-    anything but a loopback address requires ``password``.
+    blocked tables, ``max_rows``, ``timeout_seconds``, ``schemas``). The plain TCP
+    listener binds to loopback. Remote clients can connect through a secure tunnel.
     """
 
     def __init__(
@@ -107,13 +109,22 @@ class QueryPilotProxy:
         password: str | None = None,
         audit_sink: AuditSink | None = None,
         allow_catalog: bool = True,
+        max_connections: int = 64,
+        handshake_timeout_seconds: float = 10,
+        idle_timeout_seconds: float = 300,
     ) -> None:
-        if password is None and not _is_loopback(host):
-            raise ValueError("Set a proxy password to listen on a non-loopback address.")
+        host = loopback_host(host)
+        if max_connections < 1:
+            raise ValueError("max_connections must be positive.")
+        for timeout in (handshake_timeout_seconds, idle_timeout_seconds):
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("Proxy socket timeouts must be finite and positive.")
         self.config = (config or QueryPilotConfig(sample_values=0)).model_copy(update={"dialect": "postgres"})
-        self.conninfo = _libpq_url(upstream_url)
+        self.conninfo = make_conninfo(_libpq_url(upstream_url), connect_timeout=math.ceil(handshake_timeout_seconds))
         self.password = password
-        self.audit_sink = audit_sink or InMemoryAuditSink()
+        self.handshake_timeout_seconds = handshake_timeout_seconds
+        self.idle_timeout_seconds = idle_timeout_seconds
+        self.audit_sink = audit_sink or InMemoryAuditSink(max_records=1000)
         self._audit_lock = threading.Lock()
         self._sessions: dict[tuple[int, bytes], _Session] = {}
         self._sessions_lock = threading.Lock()
@@ -129,7 +140,7 @@ class QueryPilotProxy:
         )
         self.visible_schema = visible_schema(schema, self.config)
 
-        self._server = _TCPServer((host, port), _Handler)
+        self._server = _TCPServer((host, port), _Handler, max_connections)
         self._server.proxy = self
         self._thread: threading.Thread | None = None
 
@@ -189,6 +200,28 @@ class _TCPServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
     proxy: QueryPilotProxy
 
+    def __init__(self, address: tuple[str, int], handler: type[_Handler], max_connections: int) -> None:
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        self.connection_slots = threading.BoundedSemaphore(max_connections)
+        super().__init__(address, handler)
+
+    def process_request(self, request: socket.socket, client_address: tuple) -> None:
+        if not self.connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request: socket.socket, client_address: tuple) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
+
 
 class _Handler(socketserver.BaseRequestHandler):
     server: _TCPServer
@@ -243,13 +276,18 @@ class _Session:
         self.implicit_failed = False
         self.skip_until_sync = False
         self.reported: dict[str, str | None] = {}
+        self.handshake_deadline: float | None = None
 
     # Connection lifecycle
 
     def run(self) -> None:
         try:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.sock.settimeout(self.proxy.handshake_timeout_seconds)
+            self.handshake_deadline = time.monotonic() + self.proxy.handshake_timeout_seconds
             if self._startup():
+                self.handshake_deadline = None
+                self.sock.settimeout(self.proxy.idle_timeout_seconds)
                 self._serve()
         except (ConnectionError, OSError, PygwireError) as exc:
             logger.debug("client %s disconnected: %s", self.address, exc)
@@ -272,6 +310,11 @@ class _Session:
         while True:
             # Parse lazily so the decoder phase can change between messages.
             yield from self.decoder
+            if self.handshake_deadline is not None:
+                remaining = self.handshake_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Proxy handshake timed out.")
+                self.sock.settimeout(remaining)
             data = self.sock.recv(65536)
             if not data:
                 return
@@ -772,15 +815,6 @@ def _mask_value(value: bytes | None, mode: str | None) -> bytes | None:
         # Hashes the value as Postgres encoded it; for text results this matches the SDK.
         return hashlib.sha256(value or b"None").hexdigest().encode()
     return b"[REDACTED]"
-
-
-def _is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def _libpq_url(url: str) -> str:

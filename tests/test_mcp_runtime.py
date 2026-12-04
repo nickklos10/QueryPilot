@@ -8,9 +8,21 @@ import pytest
 from querypilot import QueryPilot
 from querypilot.access import AccessPolicy
 from querypilot.core.types import GeneratedSQL
-from querypilot.mcp.server import create_mcp_server
+from querypilot.mcp.server import create_mcp_server, run_mcp_server
 
 CORE_TOOLS = {"list_tables", "describe_table", "search_schema", "validate_sql", "run_sql"}
+
+
+def test_http_mcp_requires_loopback_binding() -> None:
+    class Server:
+        def run(self, **options):
+            self.options = options
+
+    server = Server()
+    with pytest.raises(ValueError, match="loopback"):
+        run_mcp_server(server, "streamable-http", host="0.0.0.0")
+    run_mcp_server(server, "streamable-http", host="localhost", port=9000)
+    assert server.options == {"transport": "streamable-http", "host": "127.0.0.1", "port": 9000}
 
 
 class FakeFastMCP:

@@ -59,7 +59,7 @@ def test_ask_uses_prompt_schema_with_samples_and_hints(demo_db_url: str) -> None
             return GeneratedSQL(question=question, sql="SELECT customer_name FROM customers")
 
     qp = QueryPilot.connect(
-        demo_db_url, generator=_Recorder(), hints=["ARR is annual recurring revenue."]
+        demo_db_url, generator=_Recorder(), hints=["ARR is annual recurring revenue."], sample_values=3,
     )
     qp.ask("customer names")
 
