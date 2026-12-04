@@ -139,7 +139,7 @@ def main() -> int:
     suite = load_suite(SUITE)
     cases = [case for case in suite.cases if case.gold_sql and case.question]
     url = f"sqlite:///{FIXTURE}"
-    full_qp = QueryPilot.connect(url)
+    full_qp = QueryPilot.connect(url, sample_values=3)
     raw = full_qp.get_schema()
     fks = fk_pairs(raw)
 
@@ -179,7 +179,7 @@ def main() -> int:
 
     per_case: dict[str, dict] = {}
     for budget in args.budget:
-        qp = QueryPilot.connect(url, schema_token_budget=budget)
+        qp = QueryPilot.connect(url, schema_token_budget=budget, sample_values=3)
         rows = []
         for case in cases:
             pruned = qp.schema_for_prompt(case.question)

@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     add_connection_args(serve_parser)
     serve_parser.add_argument("--host", default=os.getenv("QUERYPILOT_HOST", "127.0.0.1"))
     serve_parser.add_argument("--port", type=int, default=int(os.getenv("QUERYPILOT_PORT", "8000")))
+    serve_parser.add_argument("--eval-suite", help="Trusted eval suite or directory of SQLite fixture cases.")
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the QueryPilot MCP server.")
     add_connection_args(mcp_parser)
@@ -118,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     proxy_parser.add_argument(
         "--password",
         default=os.getenv("QUERYPILOT_PROXY_PASSWORD"),
-        help="Password clients must send; required off loopback. Prefer QUERYPILOT_PROXY_PASSWORD.",
+        help="Password clients must send on the loopback listener. Prefer QUERYPILOT_PROXY_PASSWORD.",
     )
     proxy_parser.add_argument(
         "--audit-log",
@@ -127,6 +128,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     proxy_parser.add_argument("--max-rows", type=int, default=None, help="Row cap (overrides the policy file).")
     proxy_parser.add_argument("--timeout-seconds", type=int, default=None)
+    proxy_parser.add_argument("--max-connections", type=int, default=64)
+    proxy_parser.add_argument("--handshake-timeout-seconds", type=float, default=10)
+    proxy_parser.add_argument("--idle-timeout-seconds", type=float, default=300)
     proxy_parser.add_argument(
         "--no-catalog",
         action="store_true",
@@ -490,10 +494,25 @@ def _serve(args: argparse.Namespace) -> None:
     except ImportError as exc:
         raise SystemExit("Install querypilot[server] to use `querypilot serve`.") from exc
 
+    from querypilot.audit import InMemoryAuditSink
+    from querypilot.core.network import loopback_host
+    from querypilot.evals.factory import load_suite_or_dir
     from querypilot.server.app import create_app
 
-    app = create_app(connect_from_args(args))
-    uvicorn.run(app, host=args.host, port=args.port)
+    try:
+        host = loopback_host(args.host)
+        suite = load_suite_or_dir(args.eval_suite) if args.eval_suite else None
+        qp = connect_from_args(args)
+        qp.audit_sink = InMemoryAuditSink(max_records=1000)
+        app = create_app(
+            qp,
+            api_token=os.getenv("QUERYPILOT_API_TOKEN"),
+            admin_token=os.getenv("QUERYPILOT_ADMIN_TOKEN"),
+            eval_suite=suite,
+        )
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Could not start the HTTP server: {exc}") from exc
+    uvicorn.run(app, host=host, port=args.port)
 
 
 def _mcp(args: argparse.Namespace) -> None:
@@ -503,7 +522,10 @@ def _mcp(args: argparse.Namespace) -> None:
         server = create_mcp_server(connect_from_args(args))
     except ImportError as exc:
         raise SystemExit(f"{exc}\nRun it with: uvx --from \"querypilot[mcp]\" querypilot mcp") from exc
-    run_mcp_server(server, args.transport, host=args.host, port=args.port)
+    try:
+        run_mcp_server(server, args.transport, host=args.host, port=args.port)
+    except ValueError as exc:
+        raise SystemExit(f"Could not start the MCP server: {exc}") from exc
 
 
 def _eval_run(args: argparse.Namespace) -> int:

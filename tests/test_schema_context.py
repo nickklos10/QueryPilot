@@ -85,6 +85,7 @@ class CountingConnector:
 def _policy_qp(url: str) -> QueryPilot:
     return QueryPilot.connect(
         url,
+        sample_values=3,
         blocked_tables=["payroll"],
         access_policy=AccessPolicy(
             blocked_columns={"customers": ["region"]},
@@ -153,7 +154,7 @@ def test_samples_are_cached_per_connector(shop_db_url: str) -> None:
 
 
 def test_sampling_errors_are_swallowed(shop_db_url: str) -> None:
-    qp = QueryPilot.connect(shop_db_url)
+    qp = QueryPilot.connect(shop_db_url, sample_values=3)
 
     class Failing(CountingConnector):
         def execute_readonly(self, sql: str):
@@ -165,8 +166,8 @@ def test_sampling_errors_are_swallowed(shop_db_url: str) -> None:
     assert all(not column.sample_values for column in customers.columns)
 
 
-def test_sampling_can_be_disabled(shop_db_url: str) -> None:
-    qp = QueryPilot.connect(shop_db_url, sample_values=0)
+def test_sampling_is_disabled_by_default(shop_db_url: str) -> None:
+    qp = QueryPilot.connect(shop_db_url)
     counting = CountingConnector(qp.connector)
     qp.connector = counting
 
@@ -181,7 +182,7 @@ def test_long_values_are_truncated(tmp_path: Path) -> None:
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT);"
         f"INSERT INTO docs VALUES (1, '{'x' * 200}'), (2, '{'x' * 200}');"
     )
-    qp = QueryPilot.connect(f"sqlite:///{db}")
+    qp = QueryPilot.connect(f"sqlite:///{db}", sample_values=3)
 
     value = qp.table_details(["docs"])[0].get_column("category").sample_values[0]
 
@@ -261,7 +262,7 @@ def test_only_low_cardinality_columns_keep_samples(tmp_path: Path) -> None:
     conn.executemany("INSERT INTO tiny (label) VALUES (?)", [("a",), ("b",), ("c",)])
     conn.commit()
     conn.close()
-    qp = QueryPilot.connect(f"sqlite:///{db}")
+    qp = QueryPilot.connect(f"sqlite:///{db}", sample_values=3)
 
     events = qp.table_details(["events"])[0]
     tiny = qp.table_details(["tiny"])[0]

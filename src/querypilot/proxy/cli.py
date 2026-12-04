@@ -49,6 +49,9 @@ def run_proxy(args: argparse.Namespace) -> int:
             password=args.password,
             audit_sink=JSONLAuditSink(args.audit_log, max_cached=1000),
             allow_catalog=not args.no_catalog,
+            max_connections=args.max_connections,
+            handshake_timeout_seconds=args.handshake_timeout_seconds,
+            idle_timeout_seconds=args.idle_timeout_seconds,
         )
     except (ValueError, OSError) as exc:
         raise SystemExit(f"Could not start the proxy: {exc}") from exc

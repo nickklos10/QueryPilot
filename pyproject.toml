@@ -36,7 +36,7 @@ classifiers = [
 ]
 dependencies = [
   "psycopg[binary]>=3.0",
-  "pydantic>=2.0",
+  "pydantic>=2.4.0",
   "pyyaml>=6.0",
   "sqlalchemy>=2.0",
   "sqlglot>=25.20",
@@ -46,21 +46,23 @@ dependencies = [
 dev = [
   "duckdb>=1.1",
   "duckdb-engine>=0.13",
-  "fastapi>=0.115",
+  "fastapi>=0.165.1",
   "httpx>=0.27",
-  "langchain-core>=0.3",
-  "mcp>=1.0",
+  "langchain-core>=1.3.3",
+  "langsmith>=0.8.18",
+  "mcp>=1.30,!=2.0.*,!=2.1.*",
   "pygwire>=0.2,<0.3",
-  "pymysql>=1.1",
-  "pytest>=8.0",
+  "pymysql>=1.1.1",
+  "pytest>=9.0.3",
   "pyyaml>=6.0",
 ]
 server = [
-  "fastapi>=0.115",
+  "fastapi>=0.165.1",
   "uvicorn>=0.30",
 ]
 mcp = [
-  "mcp>=1.0",
+  "mcp>=1.30,!=2.0.*,!=2.1.*",
+  "starlette>=1.3.1",
 ]
 # Postgres wire-protocol codec for `querypilot proxy` (pure Python, no dependencies).
 proxy = [
@@ -80,21 +82,24 @@ eval = [
   "pyyaml>=6.0",
 ]
 langchain = [
-  "langchain-core>=0.3",
+  "langchain-core>=1.3.3",
+  "langsmith>=0.8.18",
 ]
 llamaindex = [
-  "llama-index-core>=0.12",
+  "llama-index-core>=0.13.0",
 ]
 openai-agents = [
   "openai-agents>=0.1",
 ]
 claude-agent = [
-  "claude-agent-sdk>=0.1",
+  "claude-agent-sdk>=0.2.121",
+  "mcp>=1.30,!=2.0.*,!=2.1.*",
+  "starlette>=1.3.1",
 ]
 runtime = [
-  "fastapi>=0.115",
+  "fastapi>=0.165.1",
   "uvicorn>=0.30",
-  "mcp>=1.0",
+  "mcp>=1.30,!=2.0.*,!=2.1.*",
 ]
 # Database drivers. SQLite and Postgres (psycopg) work out of the box.
 duckdb = [
@@ -102,13 +107,14 @@ duckdb = [
   "duckdb-engine>=0.13",
 ]
 mysql = [
-  "pymysql>=1.1",
+  "pymysql>=1.1.1",
 ]
 mssql = [
   "pyodbc>=5.0",
 ]
 snowflake = [
-  "snowflake-sqlalchemy>=1.6",
+  "snowflake-sqlalchemy>=1.11.0",
+  "snowflake-connector-python>=5.2.0",
 ]
 bigquery = [
   "sqlalchemy-bigquery>=1.11",

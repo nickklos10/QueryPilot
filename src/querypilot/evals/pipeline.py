@@ -9,9 +9,11 @@ from typing import Self
 
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 
 from querypilot.audit import AuditMetadata, InMemoryAuditSink
 from querypilot.connectors.base import BaseConnector
+from querypilot.connectors.sqlite import SQLiteConnector, sqlite_database_path
 from querypilot.core.client import QueryPilot
 from querypilot.core.types import ValidationResult
 from querypilot.evals.compare import RowsetMatch, compare_rows
@@ -313,7 +315,7 @@ def _run_question_case(
             )
         try:
             with _timer() as t:
-                gold_rows = _execute_gold(fixture_db, case.gold_sql)
+                gold_rows = _execute_gold(fixture_db, case.gold_sql, qp.config.timeout_seconds)
             timings.gold_execute_ms = t.elapsed_ms
         except Exception as exc:  # noqa: BLE001 - gold failures are per-case
             return CaseResult(
@@ -409,7 +411,14 @@ def _matches_expected_errors(error_text: str, expected: list[str]) -> bool:
     return all(needle.lower() in lowered for needle in expected)
 
 
-def _execute_gold(database_url: str, sql: str) -> list[dict]:
+def _execute_gold(database_url: str, sql: str, timeout_seconds: int) -> list[dict]:
+    if make_url(database_url).get_backend_name() == "sqlite" and sqlite_database_path(database_url) is not None:
+        fixture = SQLiteConnector(database_url, timeout_seconds=timeout_seconds)
+        try:
+            rows, _ = fixture.execute_readonly(sql)
+            return rows
+        finally:
+            fixture.engine.dispose()
     engine = create_engine(database_url)
     try:
         with engine.connect() as conn:

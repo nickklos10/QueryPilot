@@ -339,6 +339,39 @@ def test_portal_suspension_with_max_rows(proxy: QueryPilotProxy) -> None:
     assert not any(isinstance(message, PortalSuspended) for message in messages[-2:])
 
 
+def test_proxy_refuses_non_loopback_even_with_password() -> None:
+    with pytest.raises(ValueError, match="loopback"):
+        QueryPilotProxy("postgresql://unused", host="0.0.0.0", password="test-secret")
+
+
+def test_proxy_releases_connection_capacity(upstream_url: str) -> None:
+    with QueryPilotProxy(upstream_url, port=0, max_connections=1) as proxy:
+        host, port = proxy.address
+        url = f"postgresql://agent@{host}:{port}/app"
+        with psycopg.connect(url, connect_timeout=3) as conn:
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+            with pytest.raises(psycopg.OperationalError):
+                psycopg.connect(url, connect_timeout=3)
+        _wait_for(url)
+
+
+def test_proxy_expires_incomplete_handshake(upstream_url: str) -> None:
+    with (
+        QueryPilotProxy(upstream_url, port=0, handshake_timeout_seconds=0.5) as proxy,
+        socket.create_connection(proxy.address, timeout=3) as incomplete,
+    ):
+        assert incomplete.recv(1) == b""
+
+
+def test_proxy_expires_idle_client(upstream_url: str) -> None:
+    with QueryPilotProxy(upstream_url, port=0, idle_timeout_seconds=0.5) as proxy:
+        client = FrontendConnection()
+        with socket.create_connection(proxy.address, timeout=3) as idle:
+            idle.sendall(client.send(StartupMessage(params={"user": "agent", "database": "app"})))
+            _read_until(idle, client, ReadyForQuery)
+            assert idle.recv(1) == b""
+
+
 def test_password_is_required_when_configured(upstream_url: str) -> None:
     with QueryPilotProxy(upstream_url, port=0, password="s3cret") as locked:
         host, port = locked.address

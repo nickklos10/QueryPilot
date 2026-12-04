@@ -113,7 +113,7 @@ def test_empty_result_gets_one_review_with_samples_in_context(demo_db_url: str) 
         "SELECT revenue FROM invoices WHERE month = '2026-4'",
         "SELECT revenue FROM invoices WHERE month = '2026-04'",
     )
-    qp = QueryPilot.connect(demo_db_url, generator=generator)
+    qp = QueryPilot.connect(demo_db_url, generator=generator, sample_values=3)
 
     answer = qp.ask("Invoice revenue in April 2026")
 

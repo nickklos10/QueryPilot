@@ -91,7 +91,7 @@ class QueryPilot:
         schemas: list[str] | None = None,
         hints: list[str] | None = None,
         descriptions: dict[str, str] | None = None,
-        sample_values: int = 3,
+        sample_values: int = 0,
         schema_token_budget: int = 6000,
         engine_kwargs: dict[str, Any] | None = None,
     ) -> QueryPilot:

@@ -24,7 +24,7 @@ querypilot demo
 
 ```bash
 querypilot schema --db sqlite:///querypilot-demo.db              # list tables
-querypilot schema --db sqlite:///querypilot-demo.db invoices     # columns, keys, sample values
+querypilot schema --db sqlite:///querypilot-demo.db invoices     # columns and keys
 querypilot sql --db sqlite:///querypilot-demo.db "SELECT customer_nme FROM customers"
 # Error: SQL validation failed: Unknown column: customer_nme
 #   hint: Column 'customer_nme' does not exist; did you mean customers.customer_name, ...?
@@ -86,7 +86,7 @@ querypilot mcp-config claude-code --db postgresql://analyst@db/prod
 querypilot mcp-config cursor --db sqlite:///app.db   # prints the mcpServers JSON block
 ```
 
-The generated config uses the absolute path to `uvx`, which avoids the common `spawn uvx ENOENT` failure. Pass `--runner python` to launch the current environment instead. Every tool carries the MCP `readOnlyHint` annotation. `querypilot mcp --transport streamable-http --port 8000` serves the same tools over HTTP.
+The generated config uses the absolute path to `uvx`, which avoids the common `spawn uvx ENOENT` failure. Pass `--runner python` to launch the current environment instead. Every tool carries the MCP `readOnlyHint` annotation. `querypilot mcp --transport streamable-http --port 8000` serves the same tools on loopback. For remote clients, place an authenticated HTTPS gateway in front of the local listener.
 
 **OpenAI / Anthropic tool calling:**
 
@@ -133,7 +133,7 @@ Every statement then gets the following:
 - **Errors an agent can repair.** A rejection is a normal Postgres error with a SQLSTATE, the validator's message, and a `HINT`, for example `Column 'nope' does not exist. Columns of orders: id, customer_id, …`.
 - **Audit.** One JSONL record per statement goes to `--audit-log`, with the client's SQL, the SQL that ran, the row count, and the client user and application.
 
-Driver handshakes, `SET`/`SHOW` of formatting settings, and catalog queries for `psql \d` and ORM reflection pass through an allowlist. Catalog queries that could read data, such as `pg_stats` or `query_to_xml(...)`, are rejected. The policy file is a normal `querypilot.yaml`, and its `database_url` is used when you omit `--upstream`. Off loopback, set `QUERYPILOT_PROXY_PASSWORD`. Protocol coverage, known gaps (no TLS termination yet, no server-side cursors), and the reasons it fails closed are in [docs/proxy.md](docs/proxy.md).
+Driver handshakes, `SET`/`SHOW` of formatting settings, and catalog queries for `psql \d` and ORM reflection pass through an allowlist. Catalog queries that could read data, such as `pg_stats` or `query_to_xml(...)`, are rejected. The policy file is a normal `querypilot.yaml`, and its `database_url` is used when you omit `--upstream`. The proxy listens on loopback. Remote clients need an authenticated, encrypted tunnel. See [the proxy documentation](docs/proxy.md) for connection limits and protocol coverage.
 
 ## Watch the SQL your agent already runs: `querypilot trace` and `hooks`
 
@@ -151,7 +151,7 @@ With `--guard`, a PreToolUse hook validates each query against schemas cached fr
 
 When QueryPilot writes the SQL itself (`ask`, `ask_database`, evals), it uses the techniques with the largest measured gains in the text-to-SQL literature. The sources and numbers are in [docs/research/developer-needs.md](docs/research/developer-needs.md).
 
-- **Grounded schema.** The prompt shows each table as compact DDL with primary keys, foreign-key join paths, comments and real values for category-like text columns: every value when there are 10 or fewer, otherwise the 3 most common. Sample values are never drawn from blocked, masked or row-filtered columns.
+- **Grounded schema.** The prompt shows each table as compact DDL with primary keys, foreign-key join paths, and comments. Sampling real values is opt-in. Set `sample_values: 3` in `querypilot.yaml`, or pass `sample_values=3` to `QueryPilot.connect`, after reviewing which database values can be shared with your model and tool clients. Sampling excludes blocked, masked, and row-filtered columns.
 - **Your business rules.** Pass `hints=` and `descriptions=` to `connect()`, or set them in `querypilot.yaml`, for definitions such as "revenue means paid invoices only".
 - **Pruning only when needed.** Below `schema_token_budget` (default 6000 tokens) the full schema is sent. Above it, QueryPilot sends the relevant tables plus the foreign-key bridge tables that join them.
 - **A repair loop that converges.** Validation errors get "did you mean" hints. Database errors are cleaned before they go back to the model. An empty result triggers one gentle review. Up to 3 attempts by default.
@@ -525,8 +525,9 @@ Endpoints:
 - `POST /generate-sql`
 - `POST /validate-sql`
 - `POST /execute-sql`
-- `POST /evals/run`
-- `GET /audit/recent`
+Set `QUERYPILOT_API_TOKEN` to require a bearer token on the query and schema endpoints. The health endpoint stays available for readiness checks. The CLI binds to loopback, so use an authenticated HTTPS gateway for remote access.
+
+Set a separate `QUERYPILOT_ADMIN_TOKEN` to enable `GET /audit/recent`. Add `--eval-suite path/to/suite.yaml` to enable `POST /evals/run`. Both routes require the administrator bearer token. The eval endpoint accepts an empty request and runs the configured suite against separate, existing SQLite fixture files. Keep the suite and fixtures under administrator control.
 
 Example:
 
@@ -539,6 +540,8 @@ curl -X POST http://127.0.0.1:8000/validate-sql \
 ## Audit Trail
 
 QueryPilot records structured audit events for schema search, SQL generation, validation, execution, and full `ask()` flows.
+
+Audit records can contain SQL literals and user questions. Limit access to stored records and configure retention for production logs.
 
 Each audit record can include:
 

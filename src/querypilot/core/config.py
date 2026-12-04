@@ -33,7 +33,7 @@ class QueryPilotConfig(BaseModel):
     # Descriptions keyed by "table" or "table.column"; they override database comments.
     descriptions: dict[str, str] = Field(default_factory=dict)
     # Distinct values sampled per text column for the prompt; 0 disables sampling.
-    sample_values: int = Field(default=3, ge=0)
+    sample_values: int = Field(default=0, ge=0)
     # Above roughly this many prompt tokens of schema, only relevant tables are sent.
     schema_token_budget: int = Field(default=6000, ge=0)
     safety_policy: SafetyPolicy = Field(default_factory=SafetyPolicy)

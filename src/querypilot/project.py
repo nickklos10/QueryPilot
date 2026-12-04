@@ -33,7 +33,7 @@ class ProjectConfig(BaseModel):
     schemas: list[str] | None = None
     hints: list[str] = Field(default_factory=list)
     descriptions: dict[str, str] = Field(default_factory=dict)
-    sample_values: int = Field(default=3, ge=0)
+    sample_values: int = Field(default=0, ge=0)
     schema_token_budget: int = Field(default=6000, ge=0)
     access_policy: AccessPolicy | None = None
     generator: GeneratorSettings = Field(default_factory=GeneratorSettings)

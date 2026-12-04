@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections import deque
 from pathlib import Path
 from typing import Protocol
@@ -16,11 +17,16 @@ class AuditSink(Protocol):
 
 
 class InMemoryAuditSink:
-    def __init__(self) -> None:
+    def __init__(self, max_records: int | None = None) -> None:
+        if max_records is not None and max_records < 1:
+            raise ValueError("max_records must be positive.")
+        self.max_records = max_records
         self.records: list[QueryAuditRecord] = []
 
     def write(self, record: QueryAuditRecord) -> None:
         self.records.append(record)
+        if self.max_records is not None and len(self.records) > self.max_records:
+            del self.records[:-self.max_records]
 
     def recent(self, limit: int = 100) -> list[QueryAuditRecord]:
         return list(reversed(self.records[-limit:]))
@@ -34,7 +40,7 @@ class JSONLAuditSink:
 
     def write(self, record: QueryAuditRecord) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
+        with open(self.path, "a", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
             handle.write(record.model_dump_json() + "\n")
         self._records.append(record)
 

@@ -110,7 +110,7 @@ def test_describe_table_hides_policy_columns_and_masked_samples(demo_db_url: str
 
 
 def test_describe_table_shows_sample_values(demo_db_url: str) -> None:
-    qp = QueryPilot.connect(demo_db_url)
+    qp = QueryPilot.connect(demo_db_url, sample_values=3)
 
     result = qp.handle_tool_call("describe_table", {"table_names": "customers,invoices"})
 
