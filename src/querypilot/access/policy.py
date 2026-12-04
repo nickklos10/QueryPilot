@@ -19,6 +19,16 @@ class AccessPolicy(BaseModel):
     row_filters: dict[str, str] = Field(default_factory=dict)
     masking_rules: dict[str, dict[str, MaskingRule]] = Field(default_factory=dict)
 
+    def masks_for(self, table_keys: set[str]) -> dict[str, str]:
+        modes: dict[str, str] = {}
+        for name, columns in self.masking_rules.items():
+            if name.lower() in table_keys:
+                for column, rule in columns.items():
+                    key = column.lower()
+                    previous = modes.get(key, rule.mode)
+                    modes[key] = min(previous, rule.mode, key=MASK_STRENGTH.__getitem__)
+        return modes
+
     def summary(self) -> dict:
         return {
             "allowed_columns": {

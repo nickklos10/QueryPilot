@@ -255,8 +255,8 @@ class QueryPilotToolkit:
             table = visible.get_table(name)
             if table is None:
                 unknown.append(name)
-            elif table.name not in found_names:
-                found_names.append(table.name)
+            elif table.qualified_name not in found_names:
+                found_names.append(table.qualified_name)
 
         hints = _table_suggestions(unknown, visible, self.name_of("list_tables"))
         if not found_names:
@@ -264,7 +264,7 @@ class QueryPilotToolkit:
 
         described = []
         for table in self.querypilot.table_details(found_names):
-            visible_table = visible.get_table(table.name)
+            visible_table = visible.get_table(table.qualified_name)
             if visible_table is not None:
                 described.append(self._describe(table, visible_table, visible))
         payload: dict[str, Any] = {"ok": True, "tables": _fit(described, self.max_payload_chars)}
@@ -411,7 +411,9 @@ class QueryPilotToolkit:
     def _describe(
         self, table: TableSchema, visible_table: TableSchema, visible: DatabaseSchema
     ) -> dict[str, Any]:
-        masked = self._masked_columns(table.name)
+        masked = self.querypilot.config.access_policy.masks_for(
+            self.querypilot.get_schema().policy_keys(table)
+        )
         visible_columns = {column.name.lower() for column in visible_table.columns}
         entry: dict[str, Any] = {"name": table.name}
         if table.schema_name:
@@ -427,7 +429,7 @@ class QueryPilotToolkit:
         ]
         foreign_keys = []
         for key in table.foreign_keys:
-            referred = visible.get_table(key.referred_table)
+            referred = visible.foreign_key_target(table, key)
             if referred is None:
                 continue
             if any(column.lower() not in visible_columns for column in key.columns):
@@ -446,55 +448,7 @@ class QueryPilotToolkit:
 
     def visible_schema(self) -> DatabaseSchema:
         """The schema minus tables, columns and foreign keys the configuration hides."""
-        schema = self.querypilot.get_schema()
-        visible = {table.name.lower(): table for table in schema.tables if self._table_visible(table)}
-        tables = []
-        for table in visible.values():
-            columns = [column for column in table.columns if self._column_visible(table, column)]
-            kept = {column.name.lower() for column in columns}
-            foreign_keys = []
-            for key in table.foreign_keys:
-                referred = visible.get(key.referred_table.split(".")[-1].lower())
-                if referred is None or any(column.lower() not in kept for column in key.columns):
-                    continue
-                referred_columns = {
-                    column.name.lower()
-                    for column in referred.columns
-                    if self._column_visible(referred, column)
-                }
-                if all(column.lower() in referred_columns for column in key.referred_columns):
-                    foreign_keys.append(key)
-            tables.append(table.model_copy(update={"columns": columns, "foreign_keys": foreign_keys}))
-        return schema.model_copy(update={"tables": tables})
-
-    def _table_visible(self, table: TableSchema) -> bool:
-        config = self.querypilot.config
-        names = _table_keys(table)
-        if config.blocked_tables and names & _lower(config.blocked_tables):
-            return False
-        return not (config.allowed_tables and not names & _lower(config.allowed_tables))
-
-    def _column_visible(self, table: TableSchema, column: ColumnSchema) -> bool:
-        policy = self.querypilot.config.access_policy
-        names = _table_keys(table)
-        column_name = column.name.lower()
-        for table_name, columns in policy.blocked_columns.items():
-            if table_name.lower() in names and column_name in _lower(columns):
-                return False
-        for table_name, columns in policy.allowed_columns.items():
-            if table_name.lower() in names and column_name not in _lower(columns):
-                return False
-        return True
-
-    def _masked_columns(self, table_name: str) -> dict[str, str]:
-        rules = self.querypilot.config.access_policy.masking_rules
-        lowered = table_name.lower()
-        return {
-            column.lower(): rule.mode
-            for name, columns in rules.items()
-            if name.lower().split(".")[-1] == lowered
-            for column, rule in columns.items()
-        }
+        return self.querypilot.visible_schema()
 
     def _hints(self, errors: list[str], sql: str | None = None) -> list[str]:
         if not errors:
@@ -691,17 +645,6 @@ def _describe_column(column: ColumnSchema, mask_mode: str | None, max_chars: int
         if column.sample_values_complete:
             entry["all_values"] = True
     return entry
-
-
-def _table_keys(table: TableSchema) -> set[str]:
-    names = {table.name.lower()}
-    if table.schema_name:
-        names.add(f"{table.schema_name}.{table.name}".lower())
-    return names
-
-
-def _lower(values: list[str]) -> set[str]:
-    return {value.lower() for value in values}
 
 
 def _truncate(text: str, limit: int) -> str:

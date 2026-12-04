@@ -340,11 +340,10 @@ def masked_duckdb_url(tmp_path: Path) -> str:
     return f"duckdb:///{path}"
 
 
-def test_run_sql_database_errors_do_not_echo_masked_values(masked_duckdb_url: str) -> None:
+def test_run_sql_database_errors_do_not_echo_private_values(masked_duckdb_url: str) -> None:
     qp = QueryPilot.connect(
         masked_duckdb_url,
         access_policy=AccessPolicy(
-            masking_rules={"users": {"email": MaskingRule(mode="redact")}},
             row_filters={"users": "tenant_id = 42"},
         ),
     )

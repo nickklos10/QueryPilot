@@ -42,7 +42,7 @@ def search_schema(schema: DatabaseSchema, query: str) -> list[SchemaMatch]:
         if score:
             matches.append(
                 SchemaMatch(
-                    table=table.name,
+                    table=table.qualified_name,
                     column=", ".join(column_hits) if column_hits else None,
                     score=score,
                     reason="Matched " + ", ".join(reasons),
@@ -60,7 +60,7 @@ def table_scores(schema: DatabaseSchema, query: str) -> dict[str, int]:
     for table in schema.tables:
         score, _, _ = _score_table(table, terms)
         if score:
-            scores[table.name.lower()] = score
+            scores[table.qualified_name.lower()] = score
     return scores
 
 

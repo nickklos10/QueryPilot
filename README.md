@@ -129,9 +129,11 @@ Every statement then gets the following:
 
 - **Read-only enforcement.** Writes, DDL, COPY and `SET` of anything outside a small allowlist are rejected. Allowed statements run in a `READ ONLY` transaction on a session that defaults to read-only, so `COMMIT; DROP TABLE …` is rejected.
 - **Row filters and the row cap.** The rewritten SQL is what reaches the database, so the policy's `row_filters` hold under joins, subqueries and CTEs, and `LIMIT` is capped at `max_rows`.
-- **Masking.** `masking_rules` apply by output position, so `upper(email) AS contact` is masked too.
+- **Masking.** `masking_rules` apply by output position and follow aliases and derived tables. Masked columns can be projected directly. Filtering, joining, grouping, sorting, or computing expressions with them is rejected.
 - **Errors an agent can repair.** A rejection is a normal Postgres error with a SQLSTATE, the validator's message, and a `HINT`, for example `Column 'nope' does not exist. Columns of orders: id, customer_id, …`.
 - **Audit.** One JSONL record per statement goes to `--audit-log`, with the client's SQL, the SQL that ran, the row count, and the client user and application.
+
+Use schema-qualified names such as `sales.orders` in SQL and policy when the same table name exists in multiple schemas. Bare restrictions cover every matching table. Allowlist entries must identify a single relation.
 
 Driver handshakes, `SET`/`SHOW` of formatting settings, and catalog queries for `psql \d` and ORM reflection pass through an allowlist. Catalog queries that could read data, such as `pg_stats` or `query_to_xml(...)`, are rejected. The policy file is a normal `querypilot.yaml`, and its `database_url` is used when you omit `--upstream`. The proxy listens on loopback. Remote clients need an authenticated, encrypted tunnel. See [the proxy documentation](docs/proxy.md) for connection limits and protocol coverage.
 

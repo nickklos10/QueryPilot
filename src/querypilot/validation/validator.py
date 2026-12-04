@@ -8,9 +8,14 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
 
-from querypilot.access.policy import MASK_STRENGTH
+from querypilot.access.policy import MASK_STRENGTH, AccessPolicy
 from querypilot.core.config import QueryPilotConfig
-from querypilot.core.types import DatabaseSchema, PolicyCheck, ValidationResult
+from querypilot.core.types import (
+    DatabaseSchema,
+    PolicyCheck,
+    TableSchema,
+    ValidationResult,
+)
 
 _QUERY_TYPES = (exp.Select, exp.Union, exp.Intersect, exp.Except)
 _SET_OPERATION_TYPES = (exp.Union, exp.Intersect, exp.Except)
@@ -187,7 +192,7 @@ class SQLValidator:
         analysis = _QueryAnalysis()
         if is_query and non_readonly_operation is None:
             try:
-                analysis = _analyze_query(expression, schema)
+                analysis = _analyze_query(expression, schema, self.config.access_policy)
             # sqlglot raises several error types on unusual trees; any failure fails closed.
             except Exception as exc:  # noqa: BLE001
                 analysis = _QueryAnalysis(errors=[f"Could not analyze query structure: {exc}"])
@@ -199,7 +204,7 @@ class SQLValidator:
         tables = analysis.tables
         columns = sorted(
             {
-                _normalize_identifier(column.name)
+                column.name
                 for column in expression.find_all(exp.Column)
                 if column.name != "*"
             }
@@ -207,13 +212,17 @@ class SQLValidator:
         access_policy_summary = self.config.access_policy.summary()
 
         for table_name in tables:
-            if schema.get_table(table_name) is None:
+            table = schema.get_table(table_name)
+            if table is None:
                 errors.append(f"Unknown table: {table_name}")
                 blocked_reason = blocked_reason or f"Unknown table: {table_name}"
-            if self.config.blocked_tables and table_name.lower() in _lower_set(self.config.blocked_tables):
+                continue
+            if schema.policy_keys(table) & _lower_set(self.config.blocked_tables or []):
                 errors.append(f"Blocked table referenced: {table_name}")
                 blocked_reason = blocked_reason or f"Blocked table referenced: {table_name}"
-            if self.config.allowed_tables and table_name.lower() not in _lower_set(self.config.allowed_tables):
+            if self.config.allowed_tables and not (
+                schema.policy_keys(table, allow=True) & _lower_set(self.config.allowed_tables)
+            ):
                 errors.append(f"Table is not in allowed_tables: {table_name}")
                 blocked_reason = blocked_reason or f"Table is not in allowed_tables: {table_name}"
 
@@ -326,7 +335,7 @@ class SQLValidator:
                 )
             )
 
-        output_masks, mask_error = _output_masks(analysis, self.config.access_policy)
+        output_masks, mask_error = _output_masks(analysis)
         if mask_error is not None:
             errors.append(mask_error)
             blocked_reason = blocked_reason or mask_error
@@ -335,6 +344,7 @@ class SQLValidator:
         expression, row_filter_errors = _apply_row_filters(
             expression,
             analysis,
+            schema,
             self.config.access_policy.row_filters,
             self.config.dialect,
         )
@@ -345,7 +355,11 @@ class SQLValidator:
         access_policy_summary["row_filters"] = {
             table: filter_sql
             for table, filter_sql in self.config.access_policy.row_filters.items()
-            if table in tables
+            if any(
+                (resolved := schema.get_table(name)) is not None
+                and table.lower() in schema.policy_keys(resolved)
+                for name in tables
+            )
         }
 
         rewritten_sql, limit_applied = _apply_limit(expression, self.config.max_rows, self.config.dialect)
@@ -444,10 +458,6 @@ def _function_name(function: exp.Func) -> str:
     return function.sql_name().lower()
 
 
-def _normalize_identifier(identifier: str) -> str:
-    return identifier.strip('"').split(".")[-1]
-
-
 @dataclass(frozen=True)
 class _Output:
     name: str
@@ -469,15 +479,16 @@ class _QueryAnalysis:
     star_tables: set[str] = field(default_factory=set)
     has_star: bool = False
     # Every reference to a physical table, so row filters can wrap each one in place.
-    base_tables: list[exp.Table] = field(default_factory=list)
-    # Table nodes no scope claimed; row filters fail closed on these.
-    unscoped_tables: list[exp.Table] = field(default_factory=list)
+    base_tables: list[tuple[exp.Table, TableSchema]] = field(default_factory=list)
     outputs: list[_Output] = field(default_factory=list)
     outputs_complete: bool = True
+    masking_rules: dict[str, dict[str, str]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
 
-def _analyze_query(expression: exp.Expression, schema: DatabaseSchema) -> _QueryAnalysis:
+def _analyze_query(
+    expression: exp.Expression, schema: DatabaseSchema, policy: AccessPolicy
+) -> _QueryAnalysis:
     scopes = list(traverse_scope(expression))
     resolver = _ScopeResolver(scopes, schema)
     analysis = _QueryAnalysis()
@@ -488,10 +499,18 @@ def _analyze_query(expression: exp.Expression, schema: DatabaseSchema) -> _Query
         for table in scope.tables:
             seen_tables.add(id(table))
             if isinstance(scope.sources.get(table.alias_or_name), exp.Table):
-                analysis.base_tables.append(table)
+                resolved = resolver.table_for(table)
+                if resolved is None:
+                    analysis.errors.append(f"Unknown table: {table.sql()}")
+                else:
+                    analysis.base_tables.append((table, resolved))
 
         if not isinstance(scope.expression, exp.Select):
             continue
+
+        aliases = scope.selected_sources
+        if len(aliases) != len({alias.lower() for alias in aliases}):
+            analysis.errors.append("Ambiguous table aliases.")
 
         for column in _own_columns(scope):
             if _is_star(column):
@@ -508,22 +527,27 @@ def _analyze_query(expression: exp.Expression, schema: DatabaseSchema) -> _Query
             analysis.has_star = True
             for source in resolver.star_sources(scope, projection):
                 if isinstance(source, exp.Table):
-                    analysis.star_tables.add(_normalize_identifier(source.name).lower())
+                    table = resolver.table_for(source)
+                    if table is not None:
+                        analysis.star_tables.add(table.qualified_name.lower())
 
-    analysis.unscoped_tables = [
-        table for table in expression.find_all(exp.Table) if id(table) not in seen_tables
-    ]
-    analysis.tables = sorted(
-        {
-            _normalize_identifier(table.name).lower()
-            for table in [*analysis.base_tables, *analysis.unscoped_tables]
-        }
+    analysis.errors.extend(
+        f"Unknown table: {table.sql()}"
+        for table in expression.find_all(exp.Table)
+        if id(table) not in seen_tables
     )
+    analysis.tables = sorted({table.qualified_name.lower() for _, table in analysis.base_tables})
     analysis.column_errors = list(dict.fromkeys(column_errors))
 
     root = resolver.scope_for(expression)
     analysis.outputs = resolver.outputs(root) if root is not None else []
     analysis.outputs_complete = root is not None and resolver.complete
+    for _, table in analysis.base_tables:
+        masks = policy.masks_for(schema.policy_keys(table))
+        if masks:
+            analysis.masking_rules[table.qualified_name.lower()] = masks
+    if analysis.masking_rules and _masked_column_used(expression, scopes, resolver, analysis.masking_rules):
+        analysis.errors.append("Masked columns may only be used as direct output columns.")
     return analysis
 
 
@@ -539,9 +563,17 @@ class _ScopeResolver:
     def scope_for(self, node: exp.Expression) -> Scope | None:
         return self._by_expression.get(id(node))
 
+    def table_for(self, source: exp.Table) -> TableSchema | None:
+        parts = source.parts
+        if not 1 <= len(parts) <= 2 or any(
+            not isinstance(part, exp.Identifier) or "." in part.name for part in parts
+        ):
+            return None
+        return self.schema.get_table(".".join(part.name for part in parts))
+
     def resolve(self, scope: Scope, column: exp.Column) -> _Resolution:
-        name = _normalize_identifier(column.name).lower()
-        qualifier = _normalize_identifier(column.table).lower() if column.table else None
+        name = column.name.lower()
+        qualifier = column.table.lower() if column.table else None
 
         for current in _lookup_chain(scope):
             sources = _selected_sources(current)
@@ -569,7 +601,7 @@ class _ScopeResolver:
         qualifier = star.table if isinstance(star, exp.Column) else ""
         if not qualifier:
             return list(sources.values())
-        source = sources.get(_normalize_identifier(qualifier).lower())
+        source = sources.get(qualifier.lower())
         return [source] if source is not None else []
 
     def outputs(self, scope: Scope) -> list[_Output]:
@@ -597,11 +629,10 @@ class _ScopeResolver:
 
     def _resolve_in_source(self, source: exp.Table | Scope, name: str) -> _Resolution:
         if isinstance(source, exp.Table):
-            table_name = _normalize_identifier(source.name).lower()
-            table = self.schema.get_table(table_name)
-            if table is not None and table.get_column(name) is None:
+            table = self.table_for(source)
+            if table is None or table.get_column(name) is None:
                 return _Resolution(error=f"Unknown column: {name}")
-            ref = (table_name, name)
+            ref = (table.qualified_name.lower(), name)
             return _Resolution(sources=frozenset({ref}), base_ref=ref)
 
         matches = [output for output in self.outputs(source) if output.name == name]
@@ -611,7 +642,7 @@ class _ScopeResolver:
 
     def _has_column(self, source: exp.Table | Scope, name: str) -> bool:
         if isinstance(source, exp.Table):
-            table = self.schema.get_table(_normalize_identifier(source.name))
+            table = self.table_for(source)
             return table is not None and table.get_column(name) is not None
         return any(output.name == name for output in self.outputs(source))
 
@@ -626,7 +657,7 @@ class _ScopeResolver:
 
             sources: set[tuple[str, str]] = set()
             for column in projection.find_all(exp.Column):
-                if id(column) not in own_columns or _is_star(column) or _inside_count(column, projection):
+                if id(column) not in own_columns or _is_star(column):
                     continue
                 sources |= self.resolve(scope, column).sources
             for node in projection.find_all(*_QUERY_TYPES):
@@ -636,7 +667,7 @@ class _ScopeResolver:
                         sources |= output.sources
             outputs.append(
                 _Output(
-                    name=_normalize_identifier(projection.alias_or_name).lower(),
+                    name=projection.alias_or_name.lower(),
                     sources=frozenset(sources),
                 )
             )
@@ -665,11 +696,11 @@ class _ScopeResolver:
     def _source_outputs(self, source: exp.Table | Scope) -> list[_Output]:
         if isinstance(source, Scope):
             return self.outputs(source)
-        table_name = _normalize_identifier(source.name).lower()
-        table = self.schema.get_table(table_name)
+        table = self.table_for(source)
         if table is None:
             self.complete = False
             return []
+        table_name = table.qualified_name.lower()
         return [
             _Output(name=column.name.lower(), sources=frozenset({(table_name, column.name.lower())}))
             for column in table.columns
@@ -706,14 +737,14 @@ def _is_group_by_alias(scope: Scope, column: exp.Column, name: str) -> bool:
         return False
     return any(
         isinstance(projection, exp.Alias)
-        and _normalize_identifier(projection.alias).lower() == name
+        and projection.alias.lower() == name
         for projection in scope.expression.expressions
     )
 
 
 def _selected_sources(scope: Scope) -> dict[str, exp.Table | Scope]:
     return {
-        _normalize_identifier(name).lower(): source
+        name.lower(): source
         for name, (_, source) in scope.selected_sources.items()
     }
 
@@ -743,21 +774,82 @@ def _is_star(node: exp.Expression) -> bool:
     )
 
 
-def _inside_count(column: exp.Expression, stop: exp.Expression) -> bool:
-    node = column.parent
-    while node is not None and node is not stop:
-        if isinstance(node, exp.Count):
-            return True
+def _direct_projection(node: exp.Expression, select: exp.Expression) -> bool:
+    while isinstance(node.parent, (exp.Alias, exp.Paren)):
         node = node.parent
-    return isinstance(stop, exp.Count)
+    return node.parent is select and node.arg_key == "expressions"
 
 
-def _output_masks(analysis: _QueryAnalysis, access_policy) -> tuple[list[str | None], str | None]:
-    rules = {
-        table.lower(): {column.lower(): rule.mode for column, rule in columns.items()}
-        for table, columns in access_policy.masking_rules.items()
-    }
-    if not any(table in rules for table in analysis.tables):
+def _masked_column_used(
+    expression: exp.Expression,
+    scopes: list[Scope],
+    resolver: _ScopeResolver,
+    rules: dict[str, dict[str, str]],
+) -> bool:
+    def masked(sources: frozenset[tuple[str, str]]) -> bool:
+        return any(column in rules.get(table, {}) for table, column in sources)
+
+    if any(node.args.get("recursive") for node in expression.find_all(exp.With)):
+        # Recursive references need a fixed point for complete column lineage.
+        return True
+
+    for scope in scopes:
+        query = scope.expression
+        outputs = resolver.outputs(scope)
+        masked_outputs = {output.name for output in outputs if masked(output.sources)}
+        for key in ("order", "group"):
+            clause = query.args.get(key)
+            if clause is None:
+                continue
+            for item in clause.expressions:
+                value = item.this if isinstance(item, exp.Ordered) else item
+                if isinstance(value, exp.Literal) and value.is_int:
+                    index = int(value.this) - 1
+                    if 0 <= index < len(outputs) and masked(outputs[index].sources):
+                        return True
+
+        if masked_outputs:
+            if isinstance(query, _SET_OPERATION_TYPES) and (
+                not isinstance(query, exp.Union) or query.args.get("distinct") is not False
+            ):
+                return True
+            group = query.args.get("group")
+            if query.args.get("distinct") or (group and group.args.get("all")):
+                return True
+            parent = query.parent
+            if isinstance(parent, exp.Subquery) and not isinstance(parent.parent, (exp.From, exp.Join)):
+                owner = parent.find_ancestor(*_QUERY_TYPES)
+                if owner is not None and not _direct_projection(parent, owner):
+                    return True
+
+        if isinstance(query, exp.Select):
+            for join in query.args.get("joins") or []:
+                using = {identifier.name.lower() for identifier in join.args.get("using") or []}
+                natural = (join.args.get("method") or "").upper() == "NATURAL"
+                if using or natural:
+                    for source in _selected_sources(scope).values():
+                        for output in resolver._source_outputs(source):
+                            if (natural or output.name in using) and masked(output.sources):
+                                return True
+
+        # sqlglot excludes some ORDER BY aliases from scope.columns. Walk the
+        # local AST as well so they cannot bypass the projection restriction.
+        for column in query.find_all(exp.Column):
+            if column.find_ancestor(*_QUERY_TYPES) is not query or _direct_projection(column, query):
+                continue
+            if _is_star(column):
+                return True
+            aliases_visible = not isinstance(query, exp.Select) or not column.table
+            if aliases_visible and column.name.lower() in masked_outputs:
+                return True
+            if isinstance(query, exp.Select) and masked(resolver.resolve(scope, column).sources):
+                return True
+    return False
+
+
+def _output_masks(analysis: _QueryAnalysis) -> tuple[list[str | None], str | None]:
+    rules = analysis.masking_rules
+    if not rules:
         return [], None
     if not analysis.outputs_complete:
         return [], "Could not determine output columns for masking."
@@ -828,11 +920,22 @@ def _access_policy_errors(
     column_refs: list[tuple[str, str]],
     star_tables: set[str],
     schema: DatabaseSchema,
-    access_policy,
+    access_policy: AccessPolicy,
 ) -> list[str]:
     errors: list[str] = []
-    blocked = _normalized_policy_map(access_policy.blocked_columns)
-    allowed = _normalized_policy_map(access_policy.allowed_columns)
+    blocked: dict[str, set[str]] = {}
+    allowed: dict[str, set[str]] = {}
+    for name in {table for table, _ in column_refs} | star_tables:
+        table = schema.get_table(name)
+        if table is None:
+            continue
+        keys = schema.policy_keys(table)
+        for key, columns in access_policy.blocked_columns.items():
+            if key.lower() in keys:
+                blocked.setdefault(name, set()).update(_lower_set(columns))
+        for key, columns in access_policy.allowed_columns.items():
+            if key.lower() in keys:
+                allowed.setdefault(name, _lower_set(columns)).intersection_update(_lower_set(columns))
 
     for table_name, column_name in column_refs:
         blocked_columns = blocked.get(table_name, set())
@@ -864,13 +967,6 @@ def _access_policy_errors(
     return list(dict.fromkeys(errors))
 
 
-def _normalized_policy_map(policy: dict[str, list[str]]) -> dict[str, set[str]]:
-    return {
-        table.lower(): {column.lower() for column in columns}
-        for table, columns in policy.items()
-    }
-
-
 def _blocked_column_summary(errors: list[str]) -> list[str]:
     blocked: list[str] = []
     for error in errors:
@@ -882,6 +978,7 @@ def _blocked_column_summary(errors: list[str]) -> list[str]:
 def _apply_row_filters(
     expression: exp.Expression,
     analysis: _QueryAnalysis,
+    schema: DatabaseSchema,
     row_filters: dict[str, str],
     dialect: str,
 ) -> tuple[exp.Expression, list[str]]:
@@ -892,31 +989,31 @@ def _apply_row_filters(
     of another table or a spoofed alias, and keeps outer-join semantics intact.
     """
     filters = {table.lower(): filter_sql for table, filter_sql in row_filters.items() if filter_sql}
-    if not filters:
-        return expression, []
-
     errors: list[str] = []
-    for table in analysis.unscoped_tables:
-        table_name = _normalize_identifier(table.name).lower()
-        if table_name in filters:
-            errors.append(f"Row filter for {table_name} could not be applied to every reference.")
-
     conditions: dict[str, exp.Expression | None] = {}
-    for table in analysis.base_tables:
-        table_name = _normalize_identifier(table.name).lower()
-        if table_name not in filters:
-            continue
+    for node, table in analysis.base_tables:
+        table_name = table.qualified_name.lower()
+        namespace = schema.namespace(table)
+        # Bind the relation that was authorized, independent of the connection's
+        # current search path. SQLite's private connections use the main database.
+        if namespace and (dialect != "sqlite" or table.schema_name or node.db):
+            node.set("db", exp.to_identifier(namespace, quoted=True))
+        if node.name != table.name or (namespace and dialect != "sqlite" and table.name != table.name.lower()):
+            node.set("this", exp.to_identifier(table.name, quoted=True))
+        keys = schema.policy_keys(table)
         if table_name not in conditions:
+            condition = None
             try:
-                conditions[table_name] = sqlglot.parse_one(
-                    filters[table_name], into=exp.Condition, read=dialect
-                )
+                for key in sorted(keys & filters.keys()):
+                    predicate = sqlglot.parse_one(filters[key], into=exp.Condition, read=dialect)
+                    condition = exp.and_(condition, predicate) if condition is not None else predicate
             except sqlglot.errors.SqlglotError as exc:
                 errors.append(f"Invalid row filter for {table_name}: {exc}")
-                conditions[table_name] = None
+                condition = None
+            conditions[table_name] = condition
         condition = conditions[table_name]
         if condition is not None:
-            table.replace(_filtered_relation(table, condition))
+            node.replace(_filtered_relation(node, condition))
     return expression, errors
 
 

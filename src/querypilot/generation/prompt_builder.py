@@ -127,7 +127,10 @@ def build_schema_context(schema: DatabaseSchema) -> str:
 
 def render_table(table: TableSchema, dialect: str = "sqlite") -> str:
     kind = "VIEW" if table.is_view else "TABLE"
-    header = f"CREATE {kind} {_ident(table.name, dialect)} ("
+    name = _ident(table.name, dialect)
+    if table.schema_name:
+        name = f"{_ident(table.schema_name, dialect)}.{name}"
+    header = f"CREATE {kind} {name} ("
     if table.comment:
         header += f" -- {_one_line(table.comment)}"
     lines = [header]
@@ -136,7 +139,7 @@ def render_table(table: TableSchema, dialect: str = "sqlite") -> str:
         lines.append(f"  {_render_column(column, dialect)}{separator}{_column_note(column)}")
     lines.append(")")
     for foreign_key in table.foreign_keys:
-        lines.append(f"-- {_render_foreign_key(table.name, foreign_key)}")
+        lines.append(f"-- {_render_foreign_key(table.qualified_name, foreign_key)}")
     return "\n".join(lines)
 
 

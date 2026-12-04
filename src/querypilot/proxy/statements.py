@@ -273,8 +273,7 @@ class StatementPolicy:
         )
 
     def _outside_reference(self, expression: exp.Expression) -> str | None:
-        # The validator matches tables by bare name, so other.orders would pass as
-        # orders; only the schemas the proxy introspected may be named.
+        # Keep catalog and out-of-scope namespaces separate from proxied data.
         for table in expression.find_all(exp.Table):
             if table.catalog:
                 return f"Database-qualified table references are not allowed: {table.sql('postgres')}"
