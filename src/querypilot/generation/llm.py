@@ -60,16 +60,32 @@ class OpenAISQLGenerator:
         return self._create(question, prompt)
 
     def _create(self, question: str, prompt: SQLGenerationPrompt) -> GeneratedSQL:
-        # The instructions and the schema context lead and stay byte-identical
-        # across questions and repairs, so OpenAI's automatic prefix caching applies.
         response = self.client.responses.create(
             model=self.model,
-            instructions=prompt.instructions,
-            input=prompt.user_prompt,
+            input=_openai_input(prompt),
             max_output_tokens=self.max_output_tokens,
             text={"format": {"type": "json_schema", **SQL_JSON_SCHEMA}},
         )
         return _generated_from_text(question, _extract_openai_text(response))
+
+
+def _openai_input(prompt: SQLGenerationPrompt) -> list[dict[str, Any]]:
+    """Responses API ``input`` ordered for OpenAI's automatic prefix caching.
+
+    The instructions go in a leading developer message rather than top-level
+    ``instructions``: from GPT-6.2 on, top-level instructions are appended after
+    ``input`` and billed at the uncached rate even on a cache hit. The schema
+    context is its own user message, not part of the developer message: it
+    carries stored values and comments from the database, which stay data. Both
+    are byte-identical across questions and repairs, and each message ending is
+    a cache lookup boundary, so the per-call request in the last message is the
+    only part that changes.
+    """
+    return [
+        {"role": "developer", "content": [{"type": "input_text", "text": prompt.instructions}]},
+        {"role": "user", "content": [{"type": "input_text", "text": prompt.context}]},
+        {"role": "user", "content": [{"type": "input_text", "text": prompt.request}]},
+    ]
 
 
 class OpenAICompatibleSQLGenerator(OpenAISQLGenerator):

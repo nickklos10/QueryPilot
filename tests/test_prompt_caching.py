@@ -135,10 +135,33 @@ def test_openai_input_leads_with_the_schema_context() -> None:
     generator.generate("q1", _schema(), 10)
     generator.generate("q2", _schema(), 10)
 
-    assert calls[0]["input"].startswith("Schema (SQLite):")
-    context = build_sql_generation_prompt("q1", _schema(), 10).context
-    assert calls[0]["input"].startswith(context) and calls[1]["input"].startswith(context)
-    assert calls[0]["instructions"] == calls[1]["instructions"]
+    first = build_sql_generation_prompt("q1", _schema(), 10)
+    # No top-level instructions: GPT-6.2+ bills those uncached even on a cache hit.
+    assert "instructions" not in calls[0]
+    roles = [message["role"] for message in calls[0]["input"]]
+    assert roles == ["developer", "user", "user"]
+    texts = [[block["text"] for block in m["content"]] for m in calls[0]["input"]]
+    assert texts == [[first.instructions], [first.context], [first.request]]
+    assert texts[1][0].startswith("Schema (SQLite):")
+    # The developer and schema messages are the cacheable prefix; only the request changes.
+    assert calls[0]["input"][:2] == calls[1]["input"][:2]
+    assert calls[0]["input"][2] != calls[1]["input"][2]
+
+
+def test_openai_repair_keeps_the_cacheable_prefix() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def create(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return SimpleNamespace(output_text='{"sql": "SELECT 1", "explanation": "x"}')
+
+    generator = OpenAISQLGenerator(client=SimpleNamespace(responses=SimpleNamespace(create=create)))
+    generator.generate("q1", _schema(), 10)
+    validation = ValidationResult(valid=False, readonly=True, errors=["Unknown column: nope"])
+    generator.repair("q1", _schema(), 10, "SELECT nope FROM t", validation)
+
+    assert calls[0]["input"][:2] == calls[1]["input"][:2]
+    assert "SELECT nope FROM t" in calls[1]["input"][2]["content"][0]["text"]
 
 
 # --------------------------------------------------------------------- cache usage and price

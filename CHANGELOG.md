@@ -248,6 +248,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   standing instructions, so the system prompt no longer differs between
   generation and repair. `SQLGenerationPrompt` has `context` and `request`
   fields; `user_prompt` is now a property joining them.
+- `OpenAISQLGenerator` sends the instructions as a leading `developer`
+  message instead of top-level `instructions`, followed by the schema context
+  and the per-call request as two `user` messages. From GPT-6.2 on, OpenAI
+  appends top-level instructions after `input` and bills them at the uncached
+  rate even on a cache hit, so the instructions never reached the cache on the
+  default `gpt-6.2-sol`. The schema stays in a user message (database comments
+  and stored values are data), and the developer and schema messages are
+  byte-identical across questions and repairs.
 - The ask loop's wider-schema retry (after a "no SQL" answer on a pruned
   schema) now runs at most once per question instead of repeating with the
   same context.
