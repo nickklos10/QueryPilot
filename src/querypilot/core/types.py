@@ -205,6 +205,25 @@ class ValidationResult(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class ScanEstimate(BaseModel):
+    """What the warehouse says a query will scan, before it runs (dry run or EXPLAIN).
+
+    Each field is None where the engine does not report it.
+    """
+
+    engine: str
+    bytes_scanned: int | None = None
+    # Snowflake micro-partitions the query would read, of how many in its tables.
+    partitions_scanned: int | None = None
+    partitions_total: int | None = None
+    # Planner cost in the engine's own units (Redshift EXPLAIN).
+    explain_cost: float | None = None
+    # Largest scans first: table -> bytes (or partitions, for Snowflake) it would read.
+    tables: dict[str, int | None] = Field(default_factory=dict)
+    # Columns that prune the scan, by table: partitioning first, then clustering.
+    partition_columns: dict[str, list[str]] = Field(default_factory=dict)
+
+
 class QueryResult(BaseModel):
     audit_id: str | None = None
     sql: str
@@ -212,6 +231,12 @@ class QueryResult(BaseModel):
     row_count: int
     execution_time_ms: int
     access_policy: dict = Field(default_factory=dict)
+    # Warehouse cost guards (``cost_guard``): bytes the query scanned (billed bytes
+    # where the warehouse reports them, else the pre-run estimate) and its
+    # estimated warehouse cost in USD. None where unknown.
+    bytes_scanned: int | None = None
+    warehouse_cost_usd: float | None = None
+    scan: ScanEstimate | None = None
 
 
 class QueryPilotAnswer(BaseModel):
@@ -238,3 +263,6 @@ class QueryPilotAnswer(BaseModel):
     metric: str | None = None
     # The multi-sample vote held after the cascade's first tier failed, if any.
     vote: VoteSummary | None = None
+    # Bytes the query scanned and its estimated warehouse cost (``cost_guard``), if known.
+    bytes_scanned: int | None = None
+    warehouse_cost_usd: float | None = None

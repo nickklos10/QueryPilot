@@ -71,6 +71,12 @@ class CaseResult(BaseModel):
     token_usage: TokenUsage | None = None
     estimated_cost_usd: float | None = None
     cost_known: bool = False
+    # Warehouse cost guards: bytes the answer's query scanned (the estimate, for a
+    # query the guard rejected), its estimated warehouse cost in USD, and how many
+    # queries the guard rejected before they ran. None where unknown.
+    bytes_scanned: int | None = None
+    warehouse_cost_usd: float | None = None
+    cost_rejections: int = 0
 
     # Model cascade: the tier that produced the answer (or tried last), whether
     # the case escalated past the first tier and why, and the cost of each tier
@@ -197,6 +203,12 @@ def _run_question_case(
     run = qp._generate_and_run(question)
     result = _score_question_case(case, qp, comparison, run, timings)
     result.deterministic_repairs = run.deterministic_repairs
+    if run.result is not None:
+        result.bytes_scanned = run.result.bytes_scanned
+        result.warehouse_cost_usd = run.result.warehouse_cost_usd
+    else:
+        result.bytes_scanned = run.rejected_bytes
+    result.cost_rejections = run.cost_rejections
     if qp.verified is not None:
         result.verified_hit = run.verified_id is not None
     result.metric = run.metric

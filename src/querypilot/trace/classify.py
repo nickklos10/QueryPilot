@@ -20,6 +20,7 @@ UPSTREAM = "upstream"
 SYNTAX = "syntax"
 SQL_ANALYSIS = "sql_analysis"
 TOOL_INPUT = "tool_input"
+COST_LIMIT = "cost_limit"
 OTHER = "other"
 
 CLASS_LABELS = {
@@ -32,6 +33,7 @@ CLASS_LABELS = {
     SYNTAX: "Syntax / parse",
     SQL_ANALYSIS: "Other SQL analysis error",
     TOOL_INPUT: "Invalid tool call",
+    COST_LIMIT: "Over the warehouse cost cap",
     OTHER: "Other",
 }
 
@@ -56,7 +58,7 @@ _TOO_LARGE = re.compile(r"exceeds maximum allowed tokens|response too large|resu
 _SPILLED = re.compile(r"^<persisted-output>|Output too large \(", re.IGNORECASE)
 # Only the start of the text: result rows can contain any of these words.
 _FAILED_SQL = re.compile(
-    r"^\s*(?:Sql Query Failed|Error\b|MCP error|<tool_use_error>|Failed to |fetch failed)|"
+    r"^\s*(?:Sql Query Failed|Error\b|MCP error|<tool_use_error>|Failed to |fetch failed|\{\s*\"ok\":\s*false)|"
     r"Failed to execute SQL",
     re.IGNORECASE,
 )
@@ -65,6 +67,8 @@ _FAILED_SQL = re.compile(
 # wraps some engine errors ("Failed writing blob data ... [CAST_INVALID_INPUT]").
 _RULES: list[tuple[str, re.Pattern[str]]] = [
     (TOOL_INPUT, re.compile(r"Input validation error|No such tool available|Invalid arguments for tool", re.IGNORECASE)),
+    # QueryPilot's warehouse cost guard rejected the query before it ran.
+    (COST_LIMIT, re.compile(r"Query would (?:scan|read|cost) [^;]+; the cap is", re.IGNORECASE)),
     (
         UNRESOLVED_COLUMN,
         re.compile(

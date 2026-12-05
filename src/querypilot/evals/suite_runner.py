@@ -110,6 +110,14 @@ class SuiteReport(BaseModel):
     vote_answers: int | None = None
     vote_correct: int | None = None
 
+    # Warehouse cost guards (None when no case reported a scan): bytes the
+    # answers' queries scanned and their estimated warehouse cost, over the
+    # cases that reported them, and queries the guard rejected before they ran.
+    total_bytes_scanned: int | None = None
+    warehouse_cost_usd: float | None = None
+    warehouse_cost_cases: int | None = None
+    cost_rejections: int = 0
+
     tag_rollups: dict[str, TagRollup] = Field(default_factory=dict)
     failure_breakdown: dict[str, int] = Field(default_factory=dict)
     thresholds: SuiteThresholds
@@ -245,6 +253,7 @@ def _build_report(
     verified = _verified_stats(results)
     metric = _metric_stats(results)
     voting = _vote_stats(results)
+    warehouse = _warehouse_stats(results)
 
     tag_rollups = _build_tag_rollups(results)
     failure_breakdown = _build_failure_breakdown(results)
@@ -295,12 +304,24 @@ def _build_report(
         **verified,
         **metric,
         **voting,
+        **warehouse,
         tag_rollups=tag_rollups,
         failure_breakdown=failure_breakdown,
         thresholds=suite.thresholds,
         threshold_violations=threshold_violations,
         case_results=results,
     )
+
+
+def _warehouse_stats(results: list[CaseResult]) -> dict[str, Any]:
+    scanned = [r.bytes_scanned for r in results if r.bytes_scanned is not None]
+    costs = [r.warehouse_cost_usd for r in results if r.warehouse_cost_usd is not None]
+    return {
+        "total_bytes_scanned": sum(scanned) if scanned else None,
+        "warehouse_cost_usd": round(sum(costs), 6) if costs else None,
+        "warehouse_cost_cases": len(costs) if costs else None,
+        "cost_rejections": sum(r.cost_rejections for r in results),
+    }
 
 
 def _cache_stats(results: list[CaseResult]) -> dict[str, Any]:

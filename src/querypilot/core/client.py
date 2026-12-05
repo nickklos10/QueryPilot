@@ -27,7 +27,7 @@ from querypilot.connectors.registry import (
     dialect_from_url,
     normalize_dialect,
 )
-from querypilot.core.config import QueryPilotConfig, SafetyPolicy
+from querypilot.core.config import CostGuardSettings, QueryPilotConfig, SafetyPolicy
 from querypilot.core.limits import (
     MAX_QUESTION_BYTES,
     GenerationBudget,
@@ -47,6 +47,12 @@ from querypilot.core.types import (
     TableSchema,
     ValidationResult,
     VoteSummary,
+)
+from querypilot.execution.cost import (
+    CostLimitError,
+    attach_cost,
+    check_scan,
+    estimate_scan,
 )
 from querypilot.execution.formatter import explain_result
 from querypilot.execution.runner import execute
@@ -108,6 +114,7 @@ class QueryPilot:
         if verified_examples < 0:
             raise ValueError("verified_examples must be 0 or more.")
         self._generation_budget = GenerationBudget()
+        connector.cost_guard = config.cost_guard
         self.connector = connector
         # Introspection always uses the shared connection, not a caller's own.
         self._schema_connector = connector
@@ -166,6 +173,7 @@ class QueryPilot:
         metrics: Mapping[str, MetricDefinition | dict[str, Any]] | None = None,
         identities: IdentityRegistry | None = None,
         identity: Identity | str | None = None,
+        cost_guard: CostGuardSettings | Mapping[str, Any] | None = None,
     ) -> QueryPilot:
         """Connect to a SQLAlchemy URL or ``Engine``; the SQL dialect is inferred from it unless given.
 
@@ -187,6 +195,10 @@ class QueryPilot:
 
         ``identities`` (an ``IdentityRegistry``) maps callers to access policies;
         ``identity`` is who this client acts for (see ``as_user``).
+
+        ``cost_guard`` (``CostGuardSettings`` or a dict in the querypilot.yaml
+        ``cost_guard:`` shape) caps what a query may scan: each query is estimated
+        first and rejected above the cap with feedback the model can act on.
         """
         resolved_dialect = normalize_dialect(dialect) if dialect else dialect_from_url(database_url)
         config = QueryPilotConfig(
@@ -205,6 +217,7 @@ class QueryPilot:
             result_checks=result_checks,
             safety_policy=safety_policy or SafetyPolicy(),
             access_policy=access_policy or AccessPolicy(),
+            cost_guard=CostGuardSettings.model_validate(cost_guard or {}),
         )
         connector = create_connector(
             database_url,
@@ -433,7 +446,21 @@ class QueryPilot:
             # The audit record keeps the full errors; the message leaves out hidden names.
             public = "; ".join(public_errors(validation.errors)) or details
             raise SQLValidationError(f"SQL validation failed: {public}")
-        result = self._run(validation)
+        try:
+            result = self._run(validation)
+        except CostLimitError as exc:
+            self._write_audit_record(
+                operation="execute_sql",
+                sql=sql,
+                rewritten_sql=validation.rewritten_sql,
+                validation=validation,
+                valid=True,
+                executed=False,
+                access_policy=validation.access_policy,
+                error=f"Cost guard: {exc}",
+                bytes_scanned=exc.estimate.bytes_scanned,
+            )
+            raise
         result.rows = self._apply_masking(result.rows, validation)
         result.access_policy = validation.access_policy
         record = self._write_audit_record(
@@ -446,6 +473,8 @@ class QueryPilot:
             row_count=result.row_count,
             execution_time_ms=result.execution_time_ms,
             access_policy=validation.access_policy,
+            bytes_scanned=result.bytes_scanned,
+            warehouse_cost_usd=result.warehouse_cost_usd,
         )
         validation.audit_id = record.audit_id
         result.audit_id = record.audit_id
@@ -475,6 +504,7 @@ class QueryPilot:
                 access_policy=run.validation.access_policy if run.validation else {},
                 error=run.audit_error or run.error,
                 vote=run.vote,
+                bytes_scanned=run.rejected_bytes,
                 **_tier_fields(run),
             )
             raise ValueError(run.error or "SQL validation failed: unknown validation error")
@@ -497,6 +527,8 @@ class QueryPilot:
             verified_id=run.verified_id,
             metric=run.metric,
             vote=run.vote,
+            bytes_scanned=result.bytes_scanned,
+            warehouse_cost_usd=result.warehouse_cost_usd,
             **_tier_fields(run),
         )
         return QueryPilotAnswer(
@@ -515,6 +547,8 @@ class QueryPilot:
             verified_id=run.verified_id,
             metric=run.metric,
             vote=run.vote,
+            bytes_scanned=result.bytes_scanned,
+            warehouse_cost_usd=result.warehouse_cost_usd,
         )
 
     def _generate_and_run(self, question: str) -> _GenerationRun:
@@ -667,6 +701,15 @@ class QueryPilot:
                         result = self._execute_validated(validation)
                     except ResultSizeLimitError:
                         raise
+                    except CostLimitError as exc:
+                        # Rejected before it ran: say what it would scan and how to narrow it.
+                        run.execute_ms += _elapsed_ms(started)
+                        run.failure = "execution"
+                        run.error = run.audit_error = f"Cost guard: {exc}"
+                        run.rejected_bytes = exc.estimate.bytes_scanned
+                        run.cost_rejections += 1
+                        feedback = exc.feedback
+                        outcome = "execution"
                     except Exception as exc:  # noqa: BLE001 - database errors become feedback
                         run.execute_ms += _elapsed_ms(started)
                         # The model's own SQL, not the rewritten one: redaction keeps its
@@ -912,10 +955,30 @@ class QueryPilot:
         return result
 
     def _run(self, validation: ValidationResult) -> QueryResult:
-        """Run validated SQL with its bind parameters, as the caller's database role if any."""
+        """Run validated SQL with its bind parameters, as the caller's database role if any.
+
+        With a ``cost_guard`` cap, the warehouse's estimate comes first and a
+        query over the cap raises ``CostLimitError`` without running.
+        """
         assert validation.rewritten_sql is not None
         role = self.identity.db_role if self.identity is not None else None
-        return execute(self.connector, validation.rewritten_sql, validation.parameters, role=role)
+        guard = self.config.cost_guard
+        sql, params = validation.rewritten_sql, validation.parameters
+        scan = estimate_scan(self.connector, sql, params, role=role) if guard.caps else None
+        rejection = check_scan(scan, guard)
+        if rejection is not None:
+            raise rejection
+        result = execute(self.connector, sql, params, role=role)
+        connector = self.connector
+        processed, billed = connector.scanned_bytes() if isinstance(connector, BaseConnector) else (None, None)
+        return attach_cost(
+            result,
+            guard,
+            engine=getattr(self.connector, "backend", None),
+            scan=scan,
+            processed=processed,
+            billed=billed,
+        )
 
     def toolkit(self, **options: Any) -> QueryPilotToolkit:
         """All agent tools (list_tables, describe_table, run_sql, ...) bound to this client.
@@ -996,6 +1059,7 @@ class QueryPilot:
                     schemas=self._connect_kwargs.get("schemas"),
                     engine_kwargs=self._connect_kwargs.get("engine_kwargs"),
                 )
+                connector.cost_guard = self._base_config.cost_guard
                 self._caller_connectors[url] = connector
         return connector
 
@@ -1119,6 +1183,9 @@ class _GenerationRun:
     verified_id: int | None = None
     # The named metric the answer's SQL was compiled from.
     metric: str | None = None
+    # Queries the cost guard rejected before they ran, and the estimated bytes of the last.
+    cost_rejections: int = 0
+    rejected_bytes: int | None = None
 
     @property
     def escalated(self) -> bool:

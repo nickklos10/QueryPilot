@@ -3,13 +3,20 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 from sys import getsizeof
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from querypilot.core.limits import ResultSizeLimitError
-from querypilot.core.types import DatabaseSchema
+from querypilot.core.types import DatabaseSchema, ScanEstimate
+
+if TYPE_CHECKING:
+    from querypilot.core.config import CostGuardSettings
 
 
 class BaseConnector(ABC):
+    # Set by QueryPilot from its config's ``cost_guard``: caps the warehouse enforces
+    # itself (BigQuery ``maximum_bytes_billed``) and the Snowflake warehouse to use.
+    cost_guard: CostGuardSettings | None = None
+
     def __init__(self, database_url: str, timeout_seconds: int = 10) -> None:
         self.database_url = database_url
         self.timeout_seconds = timeout_seconds
@@ -25,6 +32,18 @@ class BaseConnector(ABC):
         """Run ``sql`` read-only, with bind ``params`` (``:name`` in the SQL) and, where the
         database supports it, as ``role`` (Postgres ``SET LOCAL ROLE``)."""
         raise NotImplementedError
+
+    def estimate_scan(
+        self, sql: str, params: Mapping[str, Any] | None = None, *, role: str | None = None
+    ) -> ScanEstimate | None:
+        """What ``sql`` would scan, asked of the warehouse before it runs (dry run or EXPLAIN);
+        None where the database gives no estimate."""
+        return None
+
+    def scanned_bytes(self) -> tuple[int | None, int | None]:
+        """(bytes processed, bytes billed) by this thread's last query, where the warehouse
+        reports them (BigQuery); (None, None) otherwise."""
+        return None, None
 
     @staticmethod
     def rows_to_dicts(

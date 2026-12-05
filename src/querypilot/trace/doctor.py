@@ -29,9 +29,11 @@ import sqlglot
 from sqlglot import exp
 
 from querypilot.audit.types import QueryAuditRecord
+from querypilot.core.units import format_bytes
 from querypilot.trace.classify import (
     BLOCKED,
     CLASS_LABELS,
+    COST_LIMIT,
     DENIED,
     ERROR,
     NO_RESULT,
@@ -71,6 +73,8 @@ PRIMARY_FIX = {
     SYNTAX: PROMPT_FIX,
     SQL_ANALYSIS: PROMPT_FIX,
     TOOL_INPUT: PROMPT_FIX,
+    # The model needs the partition columns (prompt hints, column descriptions).
+    COST_LIMIT: PROMPT_FIX,
 }
 
 _UNRESOLVED = re.compile(
@@ -144,6 +148,20 @@ class GuardReplay:
 
 
 @dataclass
+class WarehouseStats:
+    """What the queries scanned and cost, from tool results that report it (QueryPilot's
+    run_sql and ask_database with a ``cost_guard``), and the ones the guard rejected."""
+
+    measured: int = 0
+    bytes_scanned: int = 0
+    priced: int = 0
+    cost_usd: float = 0.0
+    rejected: int = 0
+    # The largest scans, as "48.0 GB  SELECT ..." (redacted like other examples).
+    largest: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Finding:
     fix: str
     title: str
@@ -176,6 +194,7 @@ class DoctorReport:
     descriptions: dict[str, str]
     # The report covers calls from this time on (``--since``); None for all history.
     since: str | None = None
+    warehouse: WarehouseStats = field(default_factory=WarehouseStats)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2, default=str)
@@ -318,7 +337,23 @@ def diagnose(
         hints=hints,
         descriptions=descriptions,
         since=since.isoformat() if since else None,
+        warehouse=_warehouse(queries, redactor),
     )
+
+
+def _warehouse(queries: list[ToolCall], redactor: Redactor) -> WarehouseStats:
+    stats = WarehouseStats(rejected=sum(c.error_class == COST_LIMIT for c in queries))
+    scanned = [c for c in queries if c.bytes_scanned is not None]
+    stats.measured = len(scanned)
+    stats.bytes_scanned = sum(c.bytes_scanned or 0 for c in scanned)
+    priced = [c.warehouse_cost_usd for c in queries if c.warehouse_cost_usd is not None]
+    stats.priced = len(priced)
+    stats.cost_usd = round(sum(priced), 6)
+    largest = sorted(scanned, key=lambda c: -(c.bytes_scanned or 0))[:3]
+    stats.largest = [
+        f"{format_bytes(c.bytes_scanned)}  {redactor.sql(c.sql, c.dialect) if c.sql else c.tool}" for c in largest
+    ]
+    return stats
 
 
 def _class_rows(failed: list[ToolCall], ran: int) -> list[ClassRow]:
@@ -716,6 +751,20 @@ def _findings(
             )
         )
 
+    if counts.get(COST_LIMIT):
+        n = counts[COST_LIMIT]
+        findings.append(
+            Finding(
+                PROMPT_FIX,
+                "Queries scan more than the warehouse cost cap allows",
+                n,
+                f"The cost guard rejected {n} queries before they ran: their estimated scan was over "
+                "the cap. Each rejection names the partition or clustering column that would narrow it.",
+                "Add prompt hints naming each large table's partition column (e.g. \"Always filter "
+                "events on event_date\"), and describe those columns in querypilot.yaml descriptions.",
+            )
+        )
+
     if latency.stalls or counts.get(TIMEOUT):
         findings.append(
             Finding(
@@ -948,6 +997,7 @@ def render_markdown(report: DoctorReport, *, title: str = "QueryPilot trace doct
         "- First failure class: " + ", ".join(f"{CLASS_LABELS.get(k, k)} {v}" for k, v in c.by_first_class.items()),
         f"- {c.duplicate_successes} successful queries were exact repeats of an earlier success in the session",
     ]
+    lines += _warehouse_markdown(r.warehouse)
     lines += ["", "## Latency", "", "| Outcome | p50 (s) |", "|---|---:|"]
     order = ["ok", *(row.error_class for row in r.classes)]
     for name, value in sorted(lat.by_class_p50.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else 99):
@@ -999,6 +1049,35 @@ def render_markdown(report: DoctorReport, *, title: str = "QueryPilot trace doct
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _warehouse_markdown(w: WarehouseStats) -> list[str]:
+    if not w.measured and not w.rejected:
+        return []
+    lines = ["", "## Warehouse cost", ""]
+    if w.measured:
+        lines.append(f"- {w.measured:,} queries reported their scan: **{format_bytes(w.bytes_scanned)}** in total")
+    if w.priced:
+        lines.append(f"- Estimated warehouse cost **${w.cost_usd:,.4f}** over {w.priced:,} queries")
+    if w.rejected:
+        lines.append(f"- **{w.rejected}** queries rejected by the cost guard before they ran")
+    if w.largest:
+        lines += ["", "Largest scans (redacted):", ""]
+        lines += [f"- `{_one_line(example)}`" for example in w.largest]
+    return lines
+
+
+def _warehouse_terminal(w: WarehouseStats) -> list[str]:
+    if not w.measured and not w.rejected:
+        return []
+    parts = []
+    if w.measured:
+        parts.append(f"{format_bytes(w.bytes_scanned)} scanned by {w.measured:,} queries")
+    if w.priced:
+        parts.append(f"${w.cost_usd:,.4f} estimated")
+    if w.rejected:
+        parts.append(f"{w.rejected} rejected by the cost guard")
+    return ["warehouse: " + ", ".join(parts)]
+
+
 def render_terminal(report: DoctorReport) -> str:
     r = report
     lat = r.latency
@@ -1021,6 +1100,7 @@ def render_terminal(report: DoctorReport) -> str:
         f"{r.guard.false_blocks} false schema blocks of {r.guard.successes_checked:,} checked successes, "
         f"{r.guard.size_blocks_of_successes} successes sent back for a LIMIT or named columns"
         + (f"; {r.guard.fetched_schemas} schemas fetched from the API" if r.guard.fetched_schemas else "")),
+        *_warehouse_terminal(r.warehouse),
         "",
         "findings:",
     ]

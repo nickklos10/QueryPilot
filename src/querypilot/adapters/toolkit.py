@@ -22,6 +22,7 @@ from querypilot.core.limits import (
     ResultSizeLimitError,
 )
 from querypilot.core.types import ColumnSchema, DatabaseSchema, TableSchema
+from querypilot.execution.cost import CostLimitError
 from querypilot.metrics.compiler import TIME_GRAINS, MetricError
 from querypilot.validation.feedback import (
     clean_error,
@@ -352,6 +353,9 @@ class QueryPilotToolkit:
             result = qp.execute_sql(sql)
         except ResultSizeLimitError:
             raise
+        except CostLimitError as exc:
+            # Rejected before it ran: what it would scan, the cap, and how to narrow it.
+            return _error(str(exc), exc.hints)
         except ValueError as exc:
             errors = self._public_errors(precheck.errors or [str(exc).removeprefix("SQL validation failed: ")])
             return _error(f"SQL validation failed: {'; '.join(errors)}", self._hints(errors, sql))
@@ -364,6 +368,7 @@ class QueryPilotToolkit:
         payload: dict[str, Any] = {"ok": True, "sql": shown_sql}
         payload.update(self._rows_payload(result.rows, budget_used=len(shown_sql or "")))
         payload["warnings"] = [clean_error(warning) for warning in precheck.warnings]
+        _add_scan(payload, result.bytes_scanned, result.warehouse_cost_usd)
         _add_note(payload, row_note)
         return _with_note_last(payload)
 
@@ -395,6 +400,7 @@ class QueryPilotToolkit:
             payload["verified"] = True
         if answer.vote is not None and answer.vote.selected:
             payload["vote"] = f"{answer.vote.agreeing} of {answer.vote.samples} samples agreed"
+        _add_scan(payload, answer.bytes_scanned, answer.warehouse_cost_usd)
         _add_note(payload, row_note)
         return _with_note_last(payload)
 
@@ -709,6 +715,14 @@ class _ArgumentError(ValueError):
 
 def to_json(payload: Any) -> str:
     return json.dumps(payload, default=str, ensure_ascii=False, separators=(",", ":"))
+
+
+def _add_scan(payload: dict[str, Any], bytes_scanned: int | None, cost_usd: float | None) -> None:
+    """Bytes scanned and warehouse cost, when the warehouse reported them (``cost_guard``)."""
+    if bytes_scanned is not None:
+        payload["bytes_scanned"] = bytes_scanned
+    if cost_usd is not None:
+        payload["warehouse_cost_usd"] = cost_usd
 
 
 def _error(message: str, hints: list[str] | None = None) -> dict[str, Any]:

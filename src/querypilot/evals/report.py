@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from querypilot.core.units import format_bytes
 from querypilot.evals.suite_runner import SuiteReport
 
 _CHECK = "✅"  # ✅
@@ -190,11 +191,24 @@ def _latency_cost_lines(report: SuiteReport) -> list[str]:
         *_cache_lines(report),
         f"  estimated cost        ${report.estimated_cost_usd:.4f}",
         f"  cost per correct      {_cost_per_correct_text(report)}",
+        *_warehouse_lines(report),
         *_cascade_lines(report),
         *_verified_lines(report),
         *_metric_lines(report),
         *_vote_lines(report),
     ]
+
+
+def _warehouse_lines(report: SuiteReport) -> list[str]:
+    lines: list[str] = []
+    if report.total_bytes_scanned is not None:
+        lines.append(f"  warehouse scanned     {format_bytes(report.total_bytes_scanned)}")
+    if report.warehouse_cost_usd is not None:
+        cases = report.warehouse_cost_cases or 0
+        lines.append(f"  warehouse cost        ${report.warehouse_cost_usd:.4f} over {cases} cases")
+    if report.cost_rejections:
+        lines.append(f"  cost guard rejected   {report.cost_rejections} queries before they ran")
+    return lines
 
 
 def _metric_lines(report: SuiteReport) -> list[str]:

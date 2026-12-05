@@ -161,6 +161,8 @@ def create_app(
             "verified": answer.verified_id is not None,
             "metric": answer.metric,
             "vote": answer.vote.model_dump() if answer.vote is not None else None,
+            "bytes_scanned": answer.bytes_scanned,
+            "warehouse_cost_usd": answer.warehouse_cost_usd,
             "note": note,
             "data_is_untrusted": True,
         }
