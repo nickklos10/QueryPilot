@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import warnings
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from pydantic import BaseModel
 
@@ -44,7 +44,26 @@ MODEL_PRICING: dict[str, tuple[float, float]] = {
 }
 
 
+# Prompt-cache prices as multiples of the model's input price: (read, write).
+# Anthropic: reads 0.1x (0.05x on Opus 5.5 and Sonnet 5.5, 0.025x on Fable and
+# Mythos 5.1/5.2), 5-minute writes 1.25x —
+# https://platform.claude.com/docs/en/build-with-claude/prompt-caching (as of 2026-12-04).
+# Families are matched by longest prefix, like MODEL_PRICING. Models without an
+# entry (OpenAI included: the pricing page no longer lists the GPT-5.x models
+# priced above) bill cached tokens at the full input price, an overestimate.
+CACHE_PRICING: dict[str, tuple[float, float]] = {
+    "claude": (0.1, 1.25),
+    "claude-opus-5-5": (0.05, 1.25),
+    "claude-sonnet-5-5": (0.05, 1.25),
+    "claude-fable-5-1": (0.025, 1.25),
+    "claude-fable-5-2": (0.025, 1.25),
+    "claude-mythos-5-1": (0.025, 1.25),
+    "claude-mythos-5-2": (0.025, 1.25),
+}
+
+
 class TokenUsage(BaseModel):
+    # Every prompt token, cached or not (cache reads and writes included).
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
@@ -53,6 +72,10 @@ class TokenUsage(BaseModel):
     # Model calls summed into this usage (``case_usage``); ``None`` for
     # single-call usage and for reports written before this field existed.
     calls: int | None = None
+    # Prompt tokens served from / written to the provider's prompt cache (subsets
+    # of prompt_tokens); ``None`` when the response did not say.
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 class CostTracker(Protocol):
@@ -121,6 +144,15 @@ def _unwrap(namespace: Any) -> Any:
     return namespace
 
 
+class _Counts(NamedTuple):
+    """Token counts for one response; cache counts are ``None`` when not reported."""
+
+    prompt: int
+    completion: int
+    read: int | None
+    write: int | None
+
+
 class _CapturingTracker:
     """Shared wrap/restore and usage accounting for the SDK-backed trackers.
 
@@ -179,13 +211,15 @@ class _CapturingTracker:
         counts = self._tokens(self._captured[-1])
         if counts is None:
             return None
-        prompt, completion = counts
+        prompt, completion, read, write = counts
         return TokenUsage(
             prompt_tokens=prompt,
             completion_tokens=completion,
             total_tokens=prompt + completion,
             model=self._model,
-            estimated_usd=self._price(prompt, completion),
+            estimated_usd=self._price(prompt, completion, read or 0, write or 0),
+            cache_read_tokens=read,
+            cache_write_tokens=write,
         )
 
     def case_usage(self) -> TokenUsage | None:
@@ -197,7 +231,8 @@ class _CapturingTracker:
         """
         if not self._captured:
             return None
-        prompt = completion = 0
+        prompt = completion = read = write = 0
+        reported_cache = False
         complete = True
         for response in self._captured:
             counts = self._tokens(response)
@@ -206,7 +241,11 @@ class _CapturingTracker:
                 continue
             prompt += counts[0]
             completion += counts[1]
-        estimated = self._case_price(prompt, completion) if complete else None
+            if counts[2] is not None or counts[3] is not None:
+                reported_cache = True
+                read += counts[2] or 0
+                write += counts[3] or 0
+        estimated = self._case_price(prompt, completion, read, write) if complete else None
         return TokenUsage(
             prompt_tokens=prompt,
             completion_tokens=completion,
@@ -214,9 +253,11 @@ class _CapturingTracker:
             model=self._model,
             estimated_usd=estimated,
             calls=len(self._captured),
+            cache_read_tokens=read if reported_cache else None,
+            cache_write_tokens=write if reported_cache else None,
         )
 
-    def _tokens(self, response: Any) -> tuple[int, int] | None:
+    def _tokens(self, response: Any) -> _Counts | None:
         usage = getattr(response, "usage", None)
         if usage is None:
             return None
@@ -224,22 +265,31 @@ class _CapturingTracker:
         completion = _coerce_int(getattr(usage, self._completion_attr, None))
         if prompt is None and completion is None:
             return None
-        return prompt or 0, completion or 0
+        read, write = self._cache_tokens(usage)
+        return _Counts(prompt or 0, completion or 0, read, write)
 
-    def _price(self, prompt: int, completion: int) -> float | None:
-        return estimate_usd(self._model, prompt, completion)
+    def _cache_tokens(self, usage: Any) -> tuple[int | None, int | None]:
+        """Cached prompt tokens ``(read, write)``, already counted in the prompt tokens."""
+        details = getattr(usage, self._details_attr, None) if self._details_attr else None
+        return _coerce_int(getattr(details, "cached_tokens", None)), None
 
-    def _case_price(self, prompt: int, completion: int) -> float | None:
+    _details_attr: str | None = None
+
+    def _price(self, prompt: int, completion: int, read: int = 0, write: int = 0) -> float | None:
+        return estimate_usd(self._model, prompt, completion, cache_read=read, cache_write=write)
+
+    def _case_price(self, prompt: int, completion: int, read: int = 0, write: int = 0) -> float | None:
         if self._model is None:
             return None
         if _resolve_pricing(self._model) is None:
             _warn_unknown_model(self._model)
             return None
-        return estimate_usd(self._model, prompt, completion)
+        return estimate_usd(self._model, prompt, completion, cache_read=read, cache_write=write)
 
 
 class OpenAICostTracker(_CapturingTracker):
     _namespace_path = ("responses",)
+    _details_attr = "input_tokens_details"
 
 
 class LocalCostTracker(_CapturingTracker):
@@ -254,16 +304,33 @@ class LocalCostTracker(_CapturingTracker):
     _namespace_path = ("chat", "completions")
     _prompt_attr = "prompt_tokens"
     _completion_attr = "completion_tokens"
+    _details_attr = "prompt_tokens_details"
 
-    def _price(self, prompt: int, completion: int) -> float | None:
+    def _price(self, prompt: int, completion: int, read: int = 0, write: int = 0) -> float | None:
         return 0.0  # local inference is free
 
-    def _case_price(self, prompt: int, completion: int) -> float | None:
+    def _case_price(self, prompt: int, completion: int, read: int = 0, write: int = 0) -> float | None:
         return 0.0
 
 
 class AnthropicCostTracker(_CapturingTracker):
+    """Anthropic reports ``input_tokens`` as the uncached remainder only; the
+    prompt total adds the cache reads and writes back."""
+
     _namespace_path = ("messages",)
+
+    def _tokens(self, response: Any) -> _Counts | None:
+        counts = super()._tokens(response)
+        if counts is None:
+            return None
+        prompt, completion, read, write = counts
+        return _Counts(prompt + (read or 0) + (write or 0), completion, read, write)
+
+    def _cache_tokens(self, usage: Any) -> tuple[int | None, int | None]:
+        return (
+            _coerce_int(getattr(usage, "cache_read_input_tokens", None)),
+            _coerce_int(getattr(usage, "cache_creation_input_tokens", None)),
+        )
 
 
 class CascadeCostTracker:
@@ -325,6 +392,7 @@ class CascadeCostTracker:
         prompt = sum(usage.prompt_tokens for usage in known)
         completion = sum(usage.completion_tokens for usage in known)
         complete = len(known) == len(tiers) and all(u.estimated_usd is not None for u in known)
+        cached = [u for u in known if u.cache_read_tokens is not None or u.cache_write_tokens is not None]
         return TokenUsage(
             prompt_tokens=prompt,
             completion_tokens=completion,
@@ -332,6 +400,8 @@ class CascadeCostTracker:
             model=" > ".join(label for label, _ in self._trackers),
             estimated_usd=round(sum(u.estimated_usd or 0.0 for u in known), 6) if complete else None,
             calls=self.call_count(),
+            cache_read_tokens=sum(u.cache_read_tokens or 0 for u in cached) if cached else None,
+            cache_write_tokens=sum(u.cache_write_tokens or 0 for u in cached) if cached else None,
         )
 
 
@@ -384,7 +454,16 @@ def _warn_unknown_model(model: str) -> None:
     )
 
 
-def estimate_usd(model: str | None, prompt_tokens: int, completion_tokens: int) -> float | None:
+def estimate_usd(
+    model: str | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+    *,
+    cache_read: int = 0,
+    cache_write: int = 0,
+) -> float | None:
+    """Dollar cost of one usage. ``prompt_tokens`` counts every prompt token;
+    ``cache_read`` and ``cache_write`` are the parts billed at cache prices."""
     if model is None:
         return None
     pricing = _resolve_pricing(model)
@@ -392,11 +471,24 @@ def estimate_usd(model: str | None, prompt_tokens: int, completion_tokens: int) 
         _warn_unknown_model(model)
         return 0.0
     input_per_1k, output_per_1k = pricing
+    read_mult, write_mult = _cache_multipliers(model)
+    uncached = max(prompt_tokens - cache_read - cache_write, 0)
     return round(
-        (prompt_tokens / 1000.0) * input_per_1k
+        (uncached / 1000.0) * input_per_1k
+        + (cache_read / 1000.0) * input_per_1k * read_mult
+        + (cache_write / 1000.0) * input_per_1k * write_mult
         + (completion_tokens / 1000.0) * output_per_1k,
         6,
     )
+
+
+def _cache_multipliers(model: str) -> tuple[float, float]:
+    best: tuple[float, float] = (1.0, 1.0)
+    best_len = -1
+    for key, multipliers in CACHE_PRICING.items():
+        if (model == key or model.startswith(f"{key}-")) and len(key) > best_len:
+            best, best_len = multipliers, len(key)
+    return best
 
 
 def _coerce_int(value: Any) -> int | None:

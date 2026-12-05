@@ -167,6 +167,11 @@ def _repair_summary_lines(report: SuiteReport) -> list[str]:
         f"  Final pass rate       {_pct(report.pass_rate)}",
         f"  Repair rate           {_pct(report.repair_rate)}",
         f"  Avg repair attempts   {report.avg_repair_attempts:.2f}",
+        *(
+            [f"  Deterministic fixes   {report.deterministic_repairs} (no model call)"]
+            if report.deterministic_repairs
+            else []
+        ),
     ]
 
 
@@ -182,9 +187,21 @@ def _latency_cost_lines(report: SuiteReport) -> list[str]:
             f"  total tokens          prompt={report.total_prompt_tokens}, "
             f"completion={report.total_completion_tokens}"
         ),
+        *_cache_lines(report),
         f"  estimated cost        ${report.estimated_cost_usd:.4f}",
         f"  cost per correct      {_cost_per_correct_text(report)}",
         *_cascade_lines(report),
+    ]
+
+
+def _cache_lines(report: SuiteReport) -> list[str]:
+    if report.cache_hit_rate is None:
+        return []
+    return [
+        (
+            f"  prompt cache          {report.cache_hit_rate * 100:.1f}% of prompt tokens read "
+            f"from cache (read={report.cache_read_tokens}, written={report.cache_write_tokens})"
+        )
     ]
 
 

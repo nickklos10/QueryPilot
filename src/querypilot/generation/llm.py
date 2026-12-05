@@ -5,7 +5,10 @@ import re
 from typing import Any
 
 from querypilot.core.types import DatabaseSchema, GeneratedSQL, ValidationResult
-from querypilot.generation.prompt_builder import build_sql_generation_prompt
+from querypilot.generation.prompt_builder import (
+    SQLGenerationPrompt,
+    build_sql_generation_prompt,
+)
 
 SQL_JSON_SCHEMA: dict[str, Any] = {
     "name": "querypilot_sql",
@@ -37,8 +40,7 @@ class OpenAISQLGenerator:
         self.max_output_tokens = max_output_tokens
 
     def generate(self, question: str, schema: DatabaseSchema, max_rows: int) -> GeneratedSQL:
-        prompt = build_sql_generation_prompt(question, schema, max_rows)
-        return self._create(question, prompt.instructions, prompt.user_prompt)
+        return self._create(question, build_sql_generation_prompt(question, schema, max_rows))
 
     def repair(
         self,
@@ -55,13 +57,15 @@ class OpenAISQLGenerator:
             validation_errors=validation.errors,
             previous_sql=previous_sql,
         )
-        return self._create(question, prompt.instructions, prompt.user_prompt)
+        return self._create(question, prompt)
 
-    def _create(self, question: str, instructions: str, user_prompt: str) -> GeneratedSQL:
+    def _create(self, question: str, prompt: SQLGenerationPrompt) -> GeneratedSQL:
+        # The instructions and the schema context lead and stay byte-identical
+        # across questions and repairs, so OpenAI's automatic prefix caching applies.
         response = self.client.responses.create(
             model=self.model,
-            instructions=instructions,
-            input=user_prompt,
+            instructions=prompt.instructions,
+            input=prompt.user_prompt,
             max_output_tokens=self.max_output_tokens,
             text={"format": {"type": "json_schema", **SQL_JSON_SCHEMA}},
         )
@@ -94,14 +98,14 @@ class OpenAICompatibleSQLGenerator(OpenAISQLGenerator):
         self.model = model
         self.max_output_tokens = max_output_tokens
 
-    def _create(self, question: str, instructions: str, user_prompt: str) -> GeneratedSQL:
+    def _create(self, question: str, prompt: SQLGenerationPrompt) -> GeneratedSQL:
         response = self.client.chat.completions.create(
             model=self.model,
             max_tokens=self.max_output_tokens,
             response_format={"type": "json_object"},
             messages=[
-                {"role": "system", "content": instructions},
-                {"role": "user", "content": user_prompt},
+                {"role": "system", "content": prompt.instructions},
+                {"role": "user", "content": prompt.user_prompt},
             ],
         )
         return _generated_from_text(question, _extract_chat_completion_text(response))
@@ -166,8 +170,7 @@ class AnthropicSQLGenerator:
         self.client = client or _default_anthropic_client()
 
     def generate(self, question: str, schema: DatabaseSchema, max_rows: int) -> GeneratedSQL:
-        prompt = build_sql_generation_prompt(question, schema, max_rows)
-        return self._create(question, prompt.instructions, prompt.user_prompt)
+        return self._create(question, build_sql_generation_prompt(question, schema, max_rows))
 
     def repair(
         self,
@@ -184,14 +187,26 @@ class AnthropicSQLGenerator:
             validation_errors=validation.errors,
             previous_sql=previous_sql,
         )
-        return self._create(question, prompt.instructions, prompt.user_prompt)
+        return self._create(question, prompt)
 
-    def _create(self, question: str, system_prompt: str, user_prompt: str) -> GeneratedSQL:
+    def _create(self, question: str, prompt: SQLGenerationPrompt) -> GeneratedSQL:
+        # The schema context is the first block of the user turn, not part of the
+        # system prompt: it carries stored values and comments from the database,
+        # which stay data. A cache breakpoint on it caches the system prompt and
+        # the schema together; the question and repair feedback follow it.
+        context_block: dict[str, Any] = {"type": "text", "text": prompt.context}
+        if _cacheable(self.model, prompt.instructions + prompt.context):
+            context_block["cache_control"] = {"type": "ephemeral"}
         request: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
+            "system": prompt.instructions,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [context_block, {"type": "text", "text": prompt.request}],
+                }
+            ],
         }
         if self._thinking_param is not None:
             request["thinking"] = self._thinking_param
@@ -218,6 +233,48 @@ class AnthropicSQLGenerator:
                 errors=["LLM declined the request (stop_reason: refusal)."],
             )
         return _generated_from_text(question, _extract_anthropic_text(message))
+
+
+# Minimum cacheable prompt length in tokens, by model family (longest prefix
+# wins). Shorter prefixes are not cached even with a breakpoint, so the marker
+# is left off. Source: Anthropic prompt caching docs.
+_MIN_CACHEABLE_TOKENS: dict[str, int] = {
+    "claude-fable": 512,
+    "claude-mythos": 512,
+    "claude-opus-5-5": 512,
+    "claude-opus-5": 512,
+    "claude-sonnet-5-5": 512,
+    "claude-haiku-5-5": 512,
+    "claude-sonnet-5": 1024,
+    "claude-opus-4-8": 1024,
+    "claude-sonnet-4-6": 1024,
+    "claude-sonnet-4-5": 1024,
+    "claude-opus-4-1": 1024,
+    "claude-opus-4": 1024,
+    "claude-sonnet-4": 1024,
+    "claude-opus-4-7": 2048,
+    "claude-haiku-3-5": 2048,
+    "claude-opus-4-6": 4096,
+    "claude-opus-4-5": 4096,
+    "claude-haiku-4-5": 4096,
+}
+# Characters per token assumed when sizing a prefix. Schema DDL runs at about 3-4;
+# the low end overestimates tokens, so a borderline prefix still gets a marker
+# (a marker on a too-short prefix is ignored, not billed).
+_CHARS_PER_TOKEN = 3
+
+
+def min_cacheable_tokens(model: str) -> int:
+    """The model's minimum cacheable prefix in tokens; 0 when the model is not in the table."""
+    name = _model_family(model)
+    for family in sorted(_MIN_CACHEABLE_TOKENS, key=len, reverse=True):
+        if name == family or name.startswith(f"{family}-"):
+            return _MIN_CACHEABLE_TOKENS[family]
+    return 0
+
+
+def _cacheable(model: str, prefix: str) -> bool:
+    return len(prefix) / _CHARS_PER_TOKEN >= min_cacheable_tokens(model)
 
 
 def _model_family(model: str) -> str:
