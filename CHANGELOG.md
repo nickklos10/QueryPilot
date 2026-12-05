@@ -8,6 +8,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Warehouse cost guards.** `cost_guard:` in querypilot.yaml (or
+  `QueryPilot.connect(cost_guard=...)`, or `--max-bytes-scanned` on the CLI)
+  caps what a query may scan. Each query is estimated by the warehouse
+  before it runs (a BigQuery dry run; `EXPLAIN` on Snowflake, Databricks,
+  Redshift and Trino) and rejected above `max_bytes_scanned`,
+  `max_partitions_scanned` (Snowflake) or `max_explain_cost` (Redshift),
+  with repair feedback naming the partition or clustering column that would
+  narrow it ("Query would scan 48.0 GB; the cap is 5.0 GB. Filter on the
+  partition column event_date of analytics.events"). BigQuery jobs also
+  carry `maximum_bytes_billed`, so the warehouse enforces the cap itself;
+  `warehouse:` runs Snowflake queries on a dedicated warehouse. Bytes
+  scanned and estimated warehouse cost (BigQuery per TiB, or run time x
+  credits for time-billed warehouses) are reported on results, audit
+  records, tool results, the FastAPI `/ask` response, the eval report and
+  `querypilot trace doctor`.
 - **Per-user identity.** `identities:` in querypilot.yaml names callers
   (bearer token, groups, attributes, optional `db_role` and `database_url`)
   and `access_policies:` maps users or groups to policies, applied on top of

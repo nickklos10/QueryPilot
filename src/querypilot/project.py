@@ -15,6 +15,7 @@ from querypilot.access import (
     IdentitySettings,
     PolicyRule,
 )
+from querypilot.core.config import CostGuardSettings
 from querypilot.core.types import MetricDefinition
 
 CONFIG_FILENAMES = ("querypilot.yaml", "querypilot.yml", "querypilot.json")
@@ -94,6 +95,9 @@ class ProjectConfig(BaseModel):
     # a caller no rule matches can read nothing.
     identities: dict[str, IdentitySettings] = Field(default_factory=dict)
     access_policies: list[PolicyRule] = Field(default_factory=list)
+    # Warehouse cost guards (see README "Warehouse cost guards"): scan caps checked
+    # before each query runs, a Snowflake warehouse, and prices for the cost report.
+    cost_guard: CostGuardSettings | None = None
 
     def identity_registry(self) -> IdentityRegistry | None:
         if not self.identities and not self.access_policies:
@@ -184,6 +188,7 @@ def connect_project(config: ProjectConfig, **overrides: Any):
         "sample_values": config.sample_values,
         "schema_token_budget": config.schema_token_budget,
         "result_checks": config.result_checks,
+        "cost_guard": config.cost_guard,
     }
     kwargs.update({key: value for key, value in overrides.items() if value is not None})
     if not kwargs.get("database_url"):

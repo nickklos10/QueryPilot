@@ -14,6 +14,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 from querypilot.access import AccessPolicy
+from querypilot.core.config import CostGuardSettings
+from querypilot.core.units import parse_bytes
 from querypilot.project import (
     GeneratorSettings,
     ProjectConfig,
@@ -59,6 +61,14 @@ def add_connection_args(parser: argparse.ArgumentParser, *, generator: bool = Tr
         action="append",
         default=None,
         help="Business rule or glossary entry for the model (repeatable).",
+    )
+    parser.add_argument(
+        "--max-bytes-scanned",
+        default=os.getenv("QUERYPILOT_MAX_BYTES_SCANNED"),
+        help=(
+            "Reject queries the warehouse estimates will scan more than this, e.g. '5 GB' "
+            "(BigQuery dry run; EXPLAIN on Snowflake, Databricks, Trino). Overrides cost_guard in querypilot.yaml."
+        ),
     )
     parser.add_argument(
         "--user",
@@ -113,6 +123,10 @@ def connect_from_args(args: argparse.Namespace):
     if args.hint:
         config.hints = [*config.hints, *args.hint]
     try:
+        max_bytes = getattr(args, "max_bytes_scanned", None)
+        if max_bytes:
+            guard = config.cost_guard or CostGuardSettings()
+            config.cost_guard = guard.model_copy(update={"max_bytes_scanned": parse_bytes(max_bytes)})
         return connect_project(
             config,
             database_url=args.database_url,

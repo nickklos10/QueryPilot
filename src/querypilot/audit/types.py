@@ -53,6 +53,10 @@ class QueryAuditRecord(BaseModel):
     metric: str | None = None
     # The multi-sample vote held for the question (ask), if any.
     vote: VoteSummary | None = None
+    # Warehouse cost guards: bytes the query scanned (or would have, when the
+    # cost guard rejected it) and its estimated warehouse cost in USD.
+    bytes_scanned: int | None = None
+    warehouse_cost_usd: float | None = None
 
     @classmethod
     def create(

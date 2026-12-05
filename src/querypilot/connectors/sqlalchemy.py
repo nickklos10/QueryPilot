@@ -1,9 +1,11 @@
 """Connector for any database with a SQLAlchemy dialect."""
 from __future__ import annotations
 
+import copy
+import logging
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -11,9 +13,12 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Connection, Engine, make_url
 from sqlalchemy.exc import NoSuchModuleError
 
+from querypilot.connectors import cost as scan_cost
 from querypilot.connectors.base import BaseConnector, _bound
 from querypilot.core.limits import MAX_RESULT_BYTES
-from querypilot.core.types import DatabaseSchema
+from querypilot.core.types import DatabaseSchema, ScanEstimate
+
+logger = logging.getLogger("querypilot.connectors")
 
 # URL backend -> the querypilot extra that installs its driver.
 DRIVER_EXTRAS = {
@@ -42,7 +47,9 @@ class SQLAlchemyConnector(BaseConnector):
     - DuckDB: file databases open with ``read_only=True``; queries are interrupted at the timeout.
     - MySQL / MariaDB: ``START TRANSACTION READ ONLY`` plus a per-session statement timeout.
     - Oracle: ``SET TRANSACTION READ ONLY``.
-    - Snowflake: ``STATEMENT_TIMEOUT_IN_SECONDS``; Redshift: ``statement_timeout``.
+    - Snowflake: ``STATEMENT_TIMEOUT_IN_SECONDS``, and ``USE WAREHOUSE`` when ``cost_guard``
+      names one; Redshift: ``statement_timeout``.
+    - BigQuery: with a ``cost_guard`` byte cap, every job carries ``maximum_bytes_billed``.
     - SQLite (when given an Engine): ``PRAGMA query_only`` for the duration of the query
       (then restored to its previous value) and a progress-handler deadline at the timeout.
 
@@ -77,6 +84,60 @@ class SQLAlchemyConnector(BaseConnector):
     def execute_readonly(
         self, sql: str, params: Mapping[str, Any] | None = None, *, role: str | None = None
     ) -> tuple[list[dict], int]:
+        self._scan.value = (None, None)
+        with self._session(role) as conn:
+            self._cap_bigquery_job(conn)
+            with self._timeout(conn):
+                statement = text(sql)
+                if conn.dialect.supports_server_side_cursors:
+                    statement = statement.execution_options(yield_per=1)
+                with conn.execute(statement, *_bound(params)) as result:
+                    rows = self.rows_to_dicts(list(result.keys()), result, max_bytes=MAX_RESULT_BYTES)
+                    if self.backend == "bigquery":
+                        self._scan.value = _bigquery_job_bytes(getattr(result, "cursor", None))
+        return rows, len(rows)
+
+    def estimate_scan(
+        self, sql: str, params: Mapping[str, Any] | None = None, *, role: str | None = None
+    ) -> ScanEstimate | None:
+        """A BigQuery dry run, or EXPLAIN on Snowflake, Databricks, Redshift and Trino.
+
+        When the estimate is over a ``cost_guard`` cap, the partitioning and
+        clustering columns of the tables read are looked up for the feedback.
+        """
+        if self.backend != "bigquery" and self.backend not in scan_cost.EXPLAIN_PREFIX:
+            return None
+        with self._session(role) as conn:
+            if self.backend == "bigquery":
+                return self._bigquery_dry_run(conn, sql, params)
+            prefix = scan_cost.EXPLAIN_PREFIX[self.backend]
+            rows = [tuple(row) for row in conn.execute(text(prefix + sql), *_bound(params))]
+            if self.backend == "redshift":
+                return scan_cost.redshift_estimate(str(row[0]) for row in rows)
+            if self.backend == "databricks":
+                return scan_cost.databricks_estimate("\n".join(str(row[0]) for row in rows))
+            content = rows[0][0] if rows else "{}"
+            if self.backend == "trino":
+                return scan_cost.trino_estimate(content)
+            estimate = scan_cost.snowflake_estimate(content)
+            if self._over_cap(estimate):
+                estimate.partition_columns = _snowflake_clustering(conn, estimate)
+            return estimate
+
+    def scanned_bytes(self) -> tuple[int | None, int | None]:
+        return getattr(self._scan, "value", None) or (None, None)
+
+    @property
+    def _scan(self) -> threading.local:
+        # Per thread: one connector serves concurrent requests.
+        local = self.__dict__.get("_scan_local")
+        if local is None:
+            local = self.__dict__.setdefault("_scan_local", threading.local())
+        return local
+
+    @contextmanager
+    def _session(self, role: str | None) -> Iterator[Connection]:
+        """A connection in a transaction that is always rolled back, with the session's guards set."""
         if role and self.backend not in {"postgresql", "redshift"}:
             raise ValueError(
                 f"db_role applies to Postgres only, not {self.backend}; give the identity "
@@ -91,12 +152,7 @@ class SQLAlchemyConnector(BaseConnector):
                     conn.execute(text(statement))
                 if role:
                     conn.execute(text(f"SET LOCAL ROLE {conn.dialect.identifier_preparer.quote_identifier(role)}"))
-                with self._timeout(conn):
-                    statement = text(sql)
-                    if conn.dialect.supports_server_side_cursors:
-                        statement = statement.execution_options(yield_per=1)
-                    with conn.execute(statement, *_bound(params)) as result:
-                        rows = self.rows_to_dicts(list(result.keys()), result, max_bytes=MAX_RESULT_BYTES)
+                yield conn
             finally:
                 try:
                     transaction.rollback()
@@ -105,7 +161,52 @@ class SQLAlchemyConnector(BaseConnector):
                     for statement in resets:
                         conn.execute(text(statement))
                         conn.rollback()
-        return rows, len(rows)
+
+    def _over_cap(self, estimate: ScanEstimate) -> bool:
+        from querypilot.execution.cost import over_cap
+
+        return self.cost_guard is not None and over_cap(estimate, self.cost_guard)
+
+    def _bigquery_dry_run(self, conn: Connection, sql: str, params: Mapping[str, Any] | None) -> ScanEstimate:
+        """Ask BigQuery what the query would process, without running (or billing) it."""
+        from google.cloud.bigquery import QueryJobConfig
+
+        compiled = text(sql).compile(dialect=conn.dialect)
+        dbapi_connection = conn.connection.dbapi_connection
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute(
+                str(compiled),
+                compiled.construct_params(dict(params or {})),
+                job_config=QueryJobConfig(dry_run=True, use_query_cache=False),
+            )
+            job = cursor.query_job
+        finally:
+            cursor.close()
+        estimate = scan_cost.bigquery_estimate(job)
+        if self._over_cap(estimate):
+            try:
+                estimate.partition_columns = scan_cost.bigquery_partition_columns(dbapi_connection._client, job)
+            except Exception as exc:  # noqa: BLE001 - the feedback is still useful without them
+                logger.debug("Could not look up partition columns: %s", exc)
+        return estimate
+
+    def _cap_bigquery_job(self, conn: Connection) -> None:
+        """Put the byte cap on the job, so BigQuery itself refuses to bill past it."""
+        cap = self.cost_guard.max_bytes_scanned if self.cost_guard is not None else None
+        if self.backend != "bigquery" or cap is None:
+            return
+        client = getattr(conn.connection.dbapi_connection, "_client", None)
+        if client is None:
+            return
+        from google.cloud.bigquery import QueryJobConfig
+
+        current = getattr(client, "default_query_job_config", None)
+        config = copy.copy(current) if current is not None else QueryJobConfig()
+        existing = config.maximum_bytes_billed
+        # A tighter cap already on the connection (e.g. the URL's) stays.
+        config.maximum_bytes_billed = min(int(existing), cap) if existing else cap
+        client.default_query_job_config = config
 
     def _session_statements(self, conn: Connection | None = None) -> list[str]:
         seconds = self.timeout_seconds
@@ -120,7 +221,12 @@ class SQLAlchemyConnector(BaseConnector):
         if self.backend == "oracle":
             return ["SET TRANSACTION READ ONLY"]
         if self.backend == "snowflake":
-            return [f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {seconds}"]
+            statements = [f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {seconds}"]
+            warehouse = self.cost_guard.warehouse if self.cost_guard is not None else None
+            if warehouse:
+                # Validated as a plain identifier (CostGuardSettings), so safe unquoted.
+                statements.append(f"USE WAREHOUSE {warehouse}")
+            return statements
         if self.backend == "redshift":
             return [f"SET statement_timeout TO {seconds * 1000}"]
         if self.backend == "sqlite":
@@ -159,6 +265,45 @@ class SQLAlchemyConnector(BaseConnector):
             yield
         finally:
             timer.cancel()
+
+
+def _bigquery_job_bytes(cursor: Any) -> tuple[int | None, int | None]:
+    """(bytes processed, bytes billed) of the job a BigQuery DB-API cursor ran."""
+    job = getattr(cursor, "query_job", None)
+    source = job if job is not None else getattr(cursor, "_query_rows", None)
+    processed = getattr(source, "total_bytes_processed", None)
+    billed = getattr(source, "total_bytes_billed", None)
+    return (
+        int(processed) if isinstance(processed, int) else None,
+        int(billed) if isinstance(billed, int) else None,
+    )
+
+
+def _snowflake_clustering(conn: Connection, estimate: ScanEstimate) -> dict[str, list[str]]:
+    """Clustering key columns of the tables a Snowflake plan scans (best effort)."""
+    found: dict[str, list[str]] = {}
+    for name in list(estimate.tables)[: scan_cost.MAX_PARTITION_LOOKUPS]:
+        parts = name.split(".")
+        if len(parts) != 3:
+            continue
+        database, schema, table = parts
+        if not all(part.replace("_", "").replace("$", "").isalnum() for part in parts):
+            continue
+        try:
+            key = conn.execute(
+                text(
+                    f"SELECT clustering_key FROM {database}.information_schema.tables "
+                    "WHERE table_schema = :schema AND table_name = :table"
+                ),
+                {"schema": schema, "table": table},
+            ).scalar()
+        except Exception as exc:  # noqa: BLE001 - the feedback is still useful without them
+            logger.debug("Could not look up the clustering key of %s: %s", name, exc)
+            continue
+        columns = scan_cost.snowflake_clustering_columns(key)
+        if columns:
+            found[name] = columns
+    return found
 
 
 def _is_mariadb(conn: Connection | None, backend: str) -> bool:

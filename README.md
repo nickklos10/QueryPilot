@@ -836,6 +836,43 @@ alice.ask("Revenue by month this year")
 
 Known gaps: the proxy's catalog queries (`pg_catalog`, `information_schema`) are not filtered per identity, so a client can list table names its policy hides. Foundry's `trace` hooks already run with each user's own `FOUNDRY_TOKEN`.
 
+### Warehouse cost guards
+
+A row cap limits what comes back, not what gets scanned, and warehouses bill for the scan (BigQuery on-demand charges per byte read). Set a cap and every query is estimated by the warehouse before it runs:
+
+```yaml
+cost_guard:
+  max_bytes_scanned: 5 GB        # BigQuery, Snowflake, Databricks, Trino
+  max_partitions_scanned: 2000   # Snowflake micro-partitions
+  max_explain_cost: 1000000      # Redshift planner cost
+  warehouse: AGENT_XS            # Snowflake: run on a dedicated small warehouse
+  price_per_tib: 6.25            # BigQuery on-demand USD per TiB (the default)
+  credits_per_hour: 1            # time-billed warehouses: cost = run time x credits x price
+  price_per_credit: 3.0
+```
+
+| Engine | Estimate | Enforced by |
+| --- | --- | --- |
+| BigQuery | dry run (free): bytes processed | QueryPilot before the query runs, and `maximum_bytes_billed` on every job, so BigQuery itself refuses to bill past the cap |
+| Snowflake | `EXPLAIN USING JSON`: partitions and bytes assigned | QueryPilot; `STATEMENT_TIMEOUT_IN_SECONDS` as before, plus `USE WAREHOUSE` when `warehouse` is set |
+| Databricks | `EXPLAIN COST`: the optimizer's size for each table read | QueryPilot |
+| Redshift | `EXPLAIN`: the top node's cost | QueryPilot |
+| Trino | `EXPLAIN (TYPE IO, FORMAT JSON)`: estimated bytes read per table | QueryPilot |
+
+A query over the cap is rejected before it runs, and the rejection is repair feedback, so the model narrows the query instead of failing:
+
+```text
+Query would scan 48.0 GB; the cap is 5.0 GB. Filter on the partition column event_date of analytics.events (then user_id) to narrow it.
+```
+
+The partition and clustering columns come from the warehouse (BigQuery table metadata, Snowflake clustering keys). `ask` repairs from it like any database error; `run_sql` (MCP and the agent toolkit) returns it as `{"ok": false, "error", "hints"}`; `execute_sql` raises `CostLimitError` and writes the rejection to the audit log.
+
+Where the guard is set: `cost_guard:` in querypilot.yaml, `QueryPilot.connect(..., cost_guard={"max_bytes_scanned": "5 GB"})` in the SDK, and `--max-bytes-scanned 5GB` (or `QUERYPILOT_MAX_BYTES_SCANNED`) on any CLI command that connects, including `querypilot mcp` and `serve`.
+
+**Cost reporting.** Each query's bytes scanned (BigQuery's billed job stats; elsewhere the estimate) and estimated warehouse cost are on the result, the audit record (`bytes_scanned`, `warehouse_cost_usd`, also for rejected queries), the `run_sql` and `ask_database` tool results and the FastAPI `/ask` response. `querypilot eval run` totals them in the report ("warehouse scanned", "warehouse cost", "cost guard rejected"), and `querypilot trace doctor` adds a warehouse section from tool results that carry them, with the largest scans and a finding when the guard rejected queries.
+
+Limits: an estimate that fails (a permissions error on EXPLAIN, for example) lets the query run, where BigQuery's job cap still applies. Databricks sizes are table-level statistics, so partition pruning does not shrink them; a table without statistics gives no estimate. Engines without an estimate (SQLite, Postgres, DuckDB, MySQL) run unguarded.
+
 ## Current Scope
 
 Shipped:
@@ -847,6 +884,7 @@ Shipped:
 - grounded generation: keys, foreign keys, comments, policy-safe sample values, business hints, and threshold-gated schema pruning
 - OpenAI, Anthropic and OpenAI-compatible (Ollama, vLLM, LM Studio) generators with a repair loop for validation errors, database errors and empty results
 - column policies, row filters and result masking, per caller with `identities` and `access_policies` (identity attributes bound as parameters, Postgres `SET ROLE`, per-user connections)
+- warehouse cost guards: BigQuery dry runs and `maximum_bytes_billed`, EXPLAIN-based caps on Snowflake, Databricks, Redshift and Trino, repairable rejections, and bytes scanned and warehouse cost in audit records, eval reports and `trace doctor`
 - in-memory and JSONL audit logging
 - FastAPI server and MCP server runtimes
 - **eval-driven harness**: YAML/JSON suites, execution-truth correctness scoring, safety/repair/latency/cost metrics, per-tag rollups, failure-category breakdown, threshold violations, JSON and terminal reports
@@ -855,4 +893,4 @@ Shipped:
 
 ## Roadmap
 
-The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-candidate generation with result voting, few-shot retrieval from verified queries, warehouse cost guards (dry runs, bytes-billed caps), and multi-database MCP servers.
+The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers.

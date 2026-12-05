@@ -10,6 +10,7 @@ copy earlier history into a new file, so calls are de-duplicated by id.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -33,6 +34,9 @@ TOOL_CALL_OPERATION = "tool_call"
 
 _KEPT_OUTPUT = 2000
 _KEPT_QUESTION = 500
+# Scan stats in a QueryPilot tool result (run_sql, ask_database), e.g. over MCP.
+_BYTES_SCANNED = re.compile(r'"bytes_scanned":\s*(\d+)')
+_WAREHOUSE_COST = re.compile(r'"warehouse_cost_usd":\s*([0-9.eE+-]+)')
 
 
 @dataclass
@@ -61,6 +65,9 @@ class ToolCall:
     header: list[str] | None = None
     dataset: CachedDataset | None = None
     question: str | None = None
+    # What the query scanned and its warehouse cost, where the tool reported them.
+    bytes_scanned: int | None = None
+    warehouse_cost_usd: float | None = None
 
     @property
     def latency_s(self) -> float | None:
@@ -88,6 +95,18 @@ class ToolCall:
         self.row_count, self.spilled = outcome.row_count, outcome.spilled
         if outcome.status == OK:
             self.header = result_header(text[:20000])
+            self.bytes_scanned, self.warehouse_cost_usd = scan_stats(text)
+
+
+def scan_stats(text: str) -> tuple[int | None, float | None]:
+    """Bytes scanned and warehouse cost from a QueryPilot tool result, when it carries them."""
+    scanned = _BYTES_SCANNED.search(text)
+    cost = _WAREHOUSE_COST.search(text)
+    try:
+        usd = float(cost.group(1)) if cost else None
+    except ValueError:
+        usd = None
+    return (int(scanned.group(1)) if scanned else None), usd
 
 
 def iter_transcript_files(paths: Iterable[str | Path]) -> Iterator[Path]:
@@ -251,6 +270,8 @@ def to_audit_record(call: ToolCall) -> QueryAuditRecord:
         session_id=call.session_id,
         tool_name=call.tool,
         tool_call_id=call.call_id,
+        bytes_scanned=call.bytes_scanned,
+        warehouse_cost_usd=call.warehouse_cost_usd,
         details={
             "kind": call.kind,
             "status": call.status,
@@ -301,6 +322,8 @@ def call_from_record(record: QueryAuditRecord, registry: ToolRegistry) -> ToolCa
         header=details.get("header"),
         dataset=dataset,
         question=record.question,
+        bytes_scanned=record.bytes_scanned,
+        warehouse_cost_usd=record.warehouse_cost_usd,
     )
     if call.duration_ms is None and record.execution_time_ms is not None and call.ended_at is None:
         call.duration_ms = record.execution_time_ms
