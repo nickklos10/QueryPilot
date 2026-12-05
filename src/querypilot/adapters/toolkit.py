@@ -260,6 +260,8 @@ class QueryPilotToolkit:
             entry: dict[str, Any] = {"name": table.name}
             if table.schema_name:
                 entry["schema"] = table.schema_name
+            if table.catalog:
+                entry["catalog"] = table.catalog
             if table.is_view:
                 entry["is_view"] = True
             if table.comment:
@@ -522,6 +524,8 @@ class QueryPilotToolkit:
         entry: dict[str, Any] = {"name": table.name}
         if table.schema_name:
             entry["schema"] = table.schema_name
+        if table.catalog:
+            entry["catalog"] = table.catalog
         if table.is_view:
             entry["is_view"] = True
         if table.comment:

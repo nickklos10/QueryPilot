@@ -343,7 +343,7 @@ def _parse(text: str, dialect: str, context: str) -> exp.Expression:
 
 
 def _table_node(table: TableSchema) -> exp.Table:
-    return exp.table_(table.name, db=table.schema_name)
+    return exp.table_(table.name, db=table.schema_name, catalog=table.catalog)
 
 
 def _column_node(column: _Column) -> exp.Column:

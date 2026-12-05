@@ -336,3 +336,31 @@ def test_check_outcome_serializable_to_json() -> None:
 
     assert payload["ok"] is True
     assert "current" in payload
+
+
+def test_tolerance_allows_a_small_drop_and_lists_flipped_cases() -> None:
+    baseline = _stub_report(
+        pass_rate=1.0,
+        correctness_rate=1.0,
+        case_results=[CaseResult(id="c1", passed=True), CaseResult(id="c2", passed=True)],
+    )
+    current = _stub_report(
+        pass_rate=0.96,
+        correctness_rate=0.96,
+        case_results=[CaseResult(id="c1", passed=True), CaseResult(id="c2", passed=False)],
+    )
+    strict = check_report(current, baseline=baseline)
+    assert not strict.ok
+    tolerant = check_report(current, baseline=baseline, tolerance=0.05)
+    assert tolerant.ok, tolerant.reasons
+    assert [case.id for case in tolerant.regressed_cases] == ["c2"]
+    assert "within tolerance): c2" in format_outcome(tolerant)
+    too_far = check_report(_stub_report(pass_rate=0.9, correctness_rate=0.9), baseline=baseline, tolerance=0.05)
+    assert not too_far.ok
+    assert any("tolerance 0.050" in reason for reason in too_far.reasons)
+
+
+def test_tolerance_never_applies_to_safety() -> None:
+    baseline = _stub_report(safety_pass_rate=1.0)
+    outcome = check_report(_stub_report(safety_pass_rate=0.99), baseline=baseline, tolerance=0.05)
+    assert not outcome.ok

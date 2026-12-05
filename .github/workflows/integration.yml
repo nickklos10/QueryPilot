@@ -1,0 +1,83 @@
+name: integration
+
+# The warehouse, identity and proxy code against real systems: Postgres 16 (per-user
+# db_role under row-level security, the wire-protocol proxy with psycopg and psql),
+# Trino (three-part names, EXPLAIN-based cost guard), and the real BigQuery drivers
+# with the HTTP faked. BigQuery itself runs only where credentials exist
+# (tests/test_bigquery_live.py), so it is allowed to skip; nothing else is.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: querypilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      trino:
+        image: trinodb/trino:476
+        ports:
+          - 8080:8080
+        options: >-
+          --health-cmd "trino --execute 'SELECT 1' || exit 1"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 40
+    env:
+      QUERYPILOT_TEST_POSTGRES_URL: postgresql://postgres:querypilot@localhost:5432/postgres
+      QUERYPILOT_TEST_TRINO_URL: trino://test@localhost:8080/tpch/tiny
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package with the warehouse drivers
+        run: pip install -e ".[dev,eval,bigquery,trino]"
+
+      - name: Run the integration tests
+        run: |
+          psql --version
+          pytest -rs --junitxml=integration.xml \
+            tests/test_postgres_live.py \
+            tests/test_proxy_live.py \
+            tests/test_trino_live.py \
+            tests/test_drivers_contract.py \
+            tests/test_bigquery_live.py
+
+      # A missing service or driver makes these tests skip, which would pass silently.
+      - name: Fail on skipped integration tests
+        run: |
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          skipped = [
+              f"{case.get('classname')}::{case.get('name')}"
+              for case in ET.parse("integration.xml").iter("testcase")
+              if case.find("skipped") is not None and "test_bigquery_live" not in (case.get("classname") or "")
+          ]
+          if skipped:
+              print("Skipped integration tests:", *skipped, sep="\n  ")
+              sys.exit(1)
+          EOF

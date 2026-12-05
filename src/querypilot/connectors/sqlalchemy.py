@@ -92,9 +92,11 @@ class SQLAlchemyConnector(BaseConnector):
                 if conn.dialect.supports_server_side_cursors:
                     statement = statement.execution_options(yield_per=1)
                 with conn.execute(statement, *_bound(params)) as result:
+                    # Read before fetching: the cursor forgets its job once the rows are consumed.
+                    scan = _bigquery_job_bytes(conn, result) if self.backend == "bigquery" else None
                     rows = self.rows_to_dicts(list(result.keys()), result, max_bytes=MAX_RESULT_BYTES)
-                    if self.backend == "bigquery":
-                        self._scan.value = _bigquery_job_bytes(getattr(result, "cursor", None))
+                    if scan is not None:
+                        self._scan.value = scan
         return rows, len(rows)
 
     def estimate_scan(
@@ -168,25 +170,27 @@ class SQLAlchemyConnector(BaseConnector):
         return self.cost_guard is not None and over_cap(estimate, self.cost_guard)
 
     def _bigquery_dry_run(self, conn: Connection, sql: str, params: Mapping[str, Any] | None) -> ScanEstimate:
-        """Ask BigQuery what the query would process, without running (or billing) it."""
+        """Ask BigQuery what the query would process, without running (or billing) it.
+
+        A dry-run job (jobs.insert), not the DB-API cursor: the cursor sends dry
+        runs through jobs.query, whose answer has no job to read the referenced
+        tables from, and its ``query_job`` is None for them.
+        """
         from google.cloud.bigquery import QueryJobConfig
 
-        compiled = text(sql).compile(dialect=conn.dialect)
-        dbapi_connection = conn.connection.dbapi_connection
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute(
-                str(compiled),
-                compiled.construct_params(dict(params or {})),
-                job_config=QueryJobConfig(dry_run=True, use_query_cache=False),
+        client = _bigquery_client(conn)
+        if client is None:
+            return ScanEstimate(engine="bigquery")
+        if params:
+            # The bytes a query reads don't depend on how its values are bound.
+            sql = str(
+                text(sql).bindparams(**params).compile(dialect=conn.dialect, compile_kwargs={"literal_binds": True})
             )
-            job = cursor.query_job
-        finally:
-            cursor.close()
+        job = client.query(sql, job_config=QueryJobConfig(dry_run=True, use_query_cache=False))
         estimate = scan_cost.bigquery_estimate(job)
         if self._over_cap(estimate):
             try:
-                estimate.partition_columns = scan_cost.bigquery_partition_columns(dbapi_connection._client, job)
+                estimate.partition_columns = scan_cost.bigquery_partition_columns(client, job)
             except Exception as exc:  # noqa: BLE001 - the feedback is still useful without them
                 logger.debug("Could not look up partition columns: %s", exc)
         return estimate
@@ -196,7 +200,7 @@ class SQLAlchemyConnector(BaseConnector):
         cap = self.cost_guard.max_bytes_scanned if self.cost_guard is not None else None
         if self.backend != "bigquery" or cap is None:
             return
-        client = getattr(conn.connection.dbapi_connection, "_client", None)
+        client = _bigquery_client(conn)
         if client is None:
             return
         from google.cloud.bigquery import QueryJobConfig
@@ -267,16 +271,38 @@ class SQLAlchemyConnector(BaseConnector):
             timer.cancel()
 
 
-def _bigquery_job_bytes(cursor: Any) -> tuple[int | None, int | None]:
-    """(bytes processed, bytes billed) of the job a BigQuery DB-API cursor ran."""
-    job = getattr(cursor, "query_job", None)
-    source = job if job is not None else getattr(cursor, "_query_rows", None)
-    processed = getattr(source, "total_bytes_processed", None)
-    billed = getattr(source, "total_bytes_billed", None)
-    return (
-        int(processed) if isinstance(processed, int) else None,
-        int(billed) if isinstance(billed, int) else None,
-    )
+def _bigquery_client(conn: Connection) -> Any:
+    """The ``google.cloud.bigquery.Client`` behind a sqlalchemy-bigquery connection.
+
+    The DB-API connection keeps it as ``_client`` (no public accessor);
+    tests/test_drivers_contract.py fails if a driver release moves it.
+    """
+    return getattr(conn.connection.dbapi_connection, "_client", None)
+
+
+def _bigquery_job_bytes(conn: Connection, result: Any) -> tuple[int | None, int | None]:
+    """(bytes processed, bytes billed) of the query a BigQuery DB-API cursor just ran.
+
+    Processed comes with the rows (``RowIterator.total_bytes_processed``); billed
+    needs the job's statistics (one free jobs.get call).
+    """
+    rows = getattr(getattr(result, "cursor", None), "_query_rows", None)
+    processed = _int_or_none(getattr(rows, "total_bytes_processed", None))
+    billed = None
+    job_id = getattr(rows, "job_id", None)
+    client = _bigquery_client(conn)
+    if job_id and client is not None:
+        try:
+            job = client.get_job(job_id, project=getattr(rows, "project", None), location=getattr(rows, "location", None))
+            billed = _int_or_none(getattr(job, "total_bytes_billed", None))
+            processed = processed if processed is not None else _int_or_none(getattr(job, "total_bytes_processed", None))
+        except Exception as exc:  # noqa: BLE001 - the answer stands without the billing figure
+            logger.debug("Could not read the BigQuery job's statistics: %s", exc)
+    return processed, billed
+
+
+def _int_or_none(value: Any) -> int | None:
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _snowflake_clustering(conn: Connection, estimate: ScanEstimate) -> dict[str, list[str]]:

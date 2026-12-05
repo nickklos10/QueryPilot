@@ -218,6 +218,18 @@ class FakeClient:
             self.default_query_job_config = QueryJobConfig()
             self.default_query_job_config.maximum_bytes_billed = default_cap
         self.caps_seen: list[int | None] = []
+        self.warehouse: Warehouse | None = None
+        self.jobs: dict[str, Job] = {}
+
+    def query(self, sql: str, job_config: QueryJobConfig) -> Job:
+        # Dry runs go through jobs.insert (client.query), like the real connector.
+        assert job_config.dry_run and not job_config.use_query_cache
+        assert self.warehouse is not None
+        self.warehouse.dry_runs.append(sql)
+        return Job(self.warehouse.scan_bytes(sql))
+
+    def get_job(self, job_id: str, project: str | None = None, location: str | None = None) -> Job:
+        return self.jobs[job_id]
 
     def get_table(self, ref: Ref) -> Any:
         partitioning = types.SimpleNamespace(field="event_date")
@@ -230,28 +242,17 @@ class Warehouse:
     def __init__(self, scan_bytes, client: FakeClient | None = None) -> None:
         self.scan_bytes = scan_bytes
         self.client = client or FakeClient()
+        self.client.warehouse = self
         self.dry_runs: list[str] = []
         self.executed: list[str] = []
 
 
-class DryRunCursor:
-    def __init__(self, warehouse: Warehouse) -> None:
-        self.warehouse = warehouse
-        self.query_job: Job | None = None
-
-    def execute(self, sql: str, params: dict, job_config: QueryJobConfig) -> None:
-        assert job_config.dry_run and not job_config.use_query_cache
-        self.warehouse.dry_runs.append(sql)
-        self.query_job = Job(self.warehouse.scan_bytes(sql))
-
-    def close(self) -> None:
-        pass
-
-
 class ResultProxy:
-    def __init__(self, result: Any, job: Job) -> None:
+    def __init__(self, result: Any, job: Job, job_id: str) -> None:
         self._result = result
-        self.cursor = types.SimpleNamespace(query_job=job)
+        # The DB-API cursor's RowIterator: processed bytes with the rows, billed via jobs.get.
+        rows = types.SimpleNamespace(total_bytes_processed=job.total_bytes_processed, job_id=job_id, project="p", location="US")
+        self.cursor = types.SimpleNamespace(_query_rows=rows)
 
     def __enter__(self):
         return self
@@ -271,7 +272,7 @@ class ConnectionProxy:
         self._conn = conn
         self.warehouse = warehouse
         self.dialect = conn.dialect
-        dbapi = types.SimpleNamespace(cursor=lambda: DryRunCursor(warehouse), _client=warehouse.client)
+        dbapi = types.SimpleNamespace(_client=warehouse.client)
         self.connection = types.SimpleNamespace(dbapi_connection=dbapi)
 
     def execute(self, statement, *params):
@@ -280,7 +281,9 @@ class ConnectionProxy:
         config = self.warehouse.client.default_query_job_config
         self.warehouse.client.caps_seen.append(config.maximum_bytes_billed if config else None)
         scanned = self.warehouse.scan_bytes(sql)
-        return ResultProxy(self._conn.execute(statement, *params), Job(scanned, billed=max(scanned, 10 * 10**6)))
+        job_id = f"job-{len(self.warehouse.executed)}"
+        job = self.warehouse.client.jobs[job_id] = Job(scanned, billed=max(scanned, 10 * 10**6))
+        return ResultProxy(self._conn.execute(statement, *params), job, job_id)
 
 
 def make_db(path: Path) -> str:

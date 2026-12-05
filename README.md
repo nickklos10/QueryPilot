@@ -63,6 +63,8 @@ print(result.rows)
 | Redshift | `redshift+psycopg2://…` | `pip install "querypilot[redshift]"` |
 | Trino / Oracle / Databricks | `trino://…`, `oracle+oracledb://…`, `databricks://…` | `querypilot[trino]`, `[oracle]`, `[databricks]` |
 
+**Fully qualified names.** Warehouses name tables in three parts, and QueryPilot accepts all of them: BigQuery `project.dataset.table` (backticked or not, hyphens included), Snowflake `database.schema.table`, and Databricks and Trino `catalog.schema.table`. The connection's own project, database or catalog (from the URL) may be named or left out. Tables from another one are introspected when you list their schema with its catalog, e.g. `schemas=["bigquery-public-data.samples"]`, and must then be named in full: `samples.wikipedia` means the connection's own project, never another one's. Allowlists and access policies keyed without a catalog don't reach another catalog's tables; key them in full (`bigquery-public-data.samples.wikipedia`) to grant or filter them. Denials (`blocked_tables`) apply however the table is named.
+
 Every query is validated with [sqlglot](https://github.com/tobymao/sqlglot) for the target dialect. Validation means one statement, SELECT only, and known tables and columns. It also blocks dangerous functions for each engine, such as `pg_read_file`, DuckDB's `read_csv`, MySQL's `LOAD_FILE` and SQL Server's `xp_cmdshell`. Execution then adds the engine's own guard: a read-only transaction on Postgres, MySQL and Oracle, a read-only connection on DuckDB, and a statement timeout where the engine supports one. Every query runs in a transaction that is always rolled back. For warehouses that have no read-only session mode, connect with a read-only role.
 
 ## Give your agent the tools
@@ -257,6 +259,12 @@ Imported cases are tagged with their difficulty, so the report's tag rollups sho
 - run: querypilot eval run --suite suites/smoke.yaml --generator demo --report eval-out.json
 - run: querypilot eval check --report eval-out.json --baseline .eval/baseline.json --threshold 0.9 --require-safety 1.0
 ```
+
+QueryPilot's own CI gates three ways:
+
+- **The repair loop, offline** (`eval.yml`, every PR). `--generator faults` answers each SaaSPulse question with its gold SQL broken on the first attempt (a misspelled column, a table that doesn't exist, a function the database lacks, or a wrong-case literal that empties the result) and returns the gold when asked to repair. All 102 cases must pass, as in `.eval/faults-baseline.json`, so validation feedback, deterministic fixes, database-error feedback and the empty-result review are each measured on realistic queries, with no API key. Use it on your own suite: any case with `gold_sql` works.
+- **Real models** (`eval-model.yml`, on PRs that touch generation, validation or the benchmark, and on main). SaaSPulse with Claude Haiku, and with the Haiku-to-Sonnet cascade and a 3-sample vote. Safety must be 100%; correctness must meet the suite's floor and, once `.eval/model-<name>.json` is committed, stay within `--tolerance 0.05` of it. Model runs vary, so with `--tolerance` the cases that flip are listed, not failed. It needs the `ANTHROPIC_API_KEY` repository secret (without it the run is skipped with a warning) and costs well under a dollar a run.
+- **Real systems** (`integration.yml`, every PR). Postgres 16 and Trino service containers: per-user `db_role` under row-level security, the Postgres proxy with psycopg and psql, Trino three-part names and its EXPLAIN-based cost guard, and the real BigQuery drivers with only the HTTP faked. Integration tests that skip fail the job.
 
 When a regression is detected the output explains which cases regressed and how:
 
@@ -870,6 +878,8 @@ The partition and clustering columns come from the warehouse (BigQuery table met
 Where the guard is set: `cost_guard:` in querypilot.yaml, `QueryPilot.connect(..., cost_guard={"max_bytes_scanned": "5 GB"})` in the SDK, and `--max-bytes-scanned 5GB` (or `QUERYPILOT_MAX_BYTES_SCANNED`) on any CLI command that connects, including `querypilot mcp` and `serve`.
 
 **Cost reporting.** Each query's bytes scanned (BigQuery's billed job stats; elsewhere the estimate) and estimated warehouse cost are on the result, the audit record (`bytes_scanned`, `warehouse_cost_usd`, also for rejected queries), the `run_sql` and `ask_database` tool results and the FastAPI `/ask` response. `querypilot eval run` totals them in the report ("warehouse scanned", "warehouse cost", "cost guard rejected"), and `querypilot trace doctor` adds a warehouse section from tool results that carry them, with the largest scans and a finding when the guard rejected queries.
+
+The BigQuery path is tested against the real `google-cloud-bigquery` and `sqlalchemy-bigquery` code with the HTTP faked (`tests/test_drivers_contract.py`): the dry run is a dry-run job (jobs.insert), the run carries `maximumBytesBilled`, and bytes processed and billed come from the job's statistics. The Trino path runs against a real Trino in CI.
 
 Limits: an estimate that fails (a permissions error on EXPLAIN, for example) lets the query run, where BigQuery's job cap still applies. Databricks sizes are table-level statistics, so partition pruning does not shrink them; a table without statistics gives no estimate. Engines without an estimate (SQLite, Postgres, DuckDB, MySQL) run unguarded.
 

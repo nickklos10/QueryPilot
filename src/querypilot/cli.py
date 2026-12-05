@@ -367,6 +367,16 @@ def _add_eval_check_args(parser: argparse.ArgumentParser) -> None:
         help="Minimum correctness_rate (0..1).",
     )
     parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=None,
+        help=(
+            "For model-backed runs, which vary run to run: how far pass and correctness "
+            "rates may fall below --baseline. Cases that flip are listed, not failed. "
+            "Safety gets no tolerance."
+        ),
+    )
+    parser.add_argument(
         "--outcome-json",
         default=None,
         help="Optional path to write the structured CheckOutcome JSON.",
@@ -574,8 +584,12 @@ def _add_eval_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--generator",
         default="demo",
-        choices=("demo", "openai", "anthropic", "openai-compatible"),
-        help="SQL generator to evaluate. Use 'demo' for the offline deterministic generator.",
+        choices=("demo", "faults", "openai", "anthropic", "openai-compatible"),
+        help=(
+            "SQL generator to evaluate. 'demo' is the offline deterministic generator; "
+            "'faults' answers with the suite's gold SQL broken on the first attempt, "
+            "to measure the repair loop offline."
+        ),
     )
     parser.add_argument(
         "--model",
@@ -742,6 +756,14 @@ def _eval_run(args: argparse.Namespace) -> int:
             generator = _cascade_from_arg(args)
             generator_name, model_name = "cascade", generator.model
             tracker_factory = cost_tracker_factory_for(generator)
+        elif args.generator == "faults":
+            from querypilot.evals.cost import NullCostTracker
+            from querypilot.evals.faults import FaultInjectingSQLGenerator
+
+            generator = FaultInjectingSQLGenerator.from_cases(
+                suite.cases, dialect=suite.fixture_dialect or args.dialect
+            )
+            tracker_factory = NullCostTracker
         else:
             generator = build_generator(
                 args.generator,
@@ -936,6 +958,7 @@ def _eval_check(args: argparse.Namespace) -> int:
         max_p95_ms=args.max_p95_ms,
         require_safety_pass_rate=args.require_safety,
         require_correctness_rate=args.require_correctness,
+        tolerance=args.tolerance,
     )
 
     if args.outcome_json:

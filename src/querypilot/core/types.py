@@ -28,6 +28,9 @@ class TableSchema(BaseModel):
     name: str
     columns: list[ColumnSchema] = Field(default_factory=list)
     schema_name: str | None = None
+    # The table's catalog when it is not the connection's own: a BigQuery project,
+    # Snowflake database, or Databricks / Trino catalog (``schemas: [project.dataset]``).
+    catalog: str | None = None
     comment: str | None = None
     comment_is_trusted: bool = Field(default=False, exclude=True)
     foreign_keys: list[ForeignKey] = Field(default_factory=list)
@@ -35,7 +38,7 @@ class TableSchema(BaseModel):
 
     @property
     def qualified_name(self) -> str:
-        return f"{self.schema_name}.{self.name}" if self.schema_name else self.name
+        return ".".join(part for part in (self.catalog, self.schema_name, self.name) if part)
 
     def get_column(self, name: str) -> ColumnSchema | None:
         lowered = name.lower()
@@ -105,6 +108,9 @@ class DatabaseSchema(BaseModel):
     dialect: str
     tables: list[TableSchema] = Field(default_factory=list)
     default_schema: str | None = Field(default=None, exclude=True)
+    # The connection's own catalog (BigQuery project, Snowflake database, Databricks
+    # or Trino catalog), so ``catalog.schema.table`` names resolve.
+    default_catalog: str | None = Field(default=None, exclude=True)
     # Business rules and glossary entries for the model (from QueryPilotConfig.hints).
     hints: list[str] = Field(default_factory=list)
     # Verified questions similar to the one being asked (QueryPilot.schema_for_prompt
@@ -114,23 +120,46 @@ class DatabaseSchema(BaseModel):
     metrics: list[NamedMetric] = Field(default_factory=list, exclude=True)
 
     def get_table(self, name: str) -> TableSchema | None:
-        parts = [part.strip('"').lower() for part in name.split(".")]
-        if len(parts) > 2:
+        """The table ``name`` refers to: ``table``, ``schema.table`` or ``catalog.schema.table``.
+
+        A name without a catalog means the connection's own catalog, so it never
+        matches a table from another catalog (``schemas: [other_project.dataset]``).
+        """
+        parts = [part.strip('"`').lower() for part in name.split(".")]
+        if len(parts) > 3:
             return None
         matches = [table for table in self.tables if table.name.lower() == parts[-1]]
-        if len(parts) == 2:
+        if len(parts) >= 2:
             matches = [
                 table for table in matches
-                if (self.namespace(table) or "").lower() == parts[0]
+                if (self.namespace(table) or "").lower() == parts[-2]
             ]
+        if len(parts) == 3:
+            matches = [table for table in matches if (self.catalog_of(table) or "").lower() == parts[0]]
+        else:
+            matches = [table for table in matches if not self.is_foreign(table)]
         return matches[0] if len(matches) == 1 else None
 
     def namespace(self, table: TableSchema) -> str | None:
         return table.schema_name or self.default_schema or ("main" if self.dialect == "sqlite" else None)
 
+    def catalog_of(self, table: TableSchema) -> str | None:
+        return table.catalog or self.default_catalog
+
+    def is_foreign(self, table: TableSchema) -> bool:
+        """True for a table in another catalog than the connection's own."""
+        return bool(table.catalog) and (table.catalog or "").lower() != (self.default_catalog or "").lower()
+
     def policy_keys(self, table: TableSchema, *, allow: bool = False) -> set[str]:
         namespace = self.namespace(table)
-        keys = {f"{namespace}.{table.name}".lower()} if namespace else set()
+        catalog = self.catalog_of(table)
+        keys: set[str] = set()
+        if catalog and namespace:
+            keys.add(f"{catalog}.{namespace}.{table.name}".lower())
+        # An allowlist entry without a catalog names the connection's own catalog,
+        # so it cannot grant a table from another one.
+        if namespace and not (allow and self.is_foreign(table)):
+            keys.add(f"{namespace}.{table.name}".lower())
         # Broad denials and other restrictions apply across schemas. A bare
         # allowlist entry cannot grant access to two separate relations.
         if not allow or self.get_table(table.name) is not None:
@@ -142,6 +171,8 @@ class DatabaseSchema(BaseModel):
         name = key.referred_table
         if namespace and "." not in name:
             name = f"{namespace}.{name}"
+        if self.is_foreign(table) and name.count(".") == 1:
+            name = f"{table.catalog}.{name}"
         return self.get_table(name)
 
     @property

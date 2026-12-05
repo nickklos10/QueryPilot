@@ -189,6 +189,8 @@ def render_table(table: TableSchema, dialect: str = "sqlite") -> str:
     name = _ident(table.name, dialect)
     if table.schema_name:
         name = f"{_ident(table.schema_name, dialect)}.{name}"
+    if table.catalog:
+        name = f"{_ident(table.catalog, dialect)}.{name}"
     header = f"CREATE {kind} {name} ("
     if table.comment and table.comment_is_trusted:
         header += f" -- {_one_line(table.comment)}"

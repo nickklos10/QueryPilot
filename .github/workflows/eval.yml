@@ -81,9 +81,28 @@ jobs:
             --threshold 0.9 \
             --require-safety 1.0
 
+      # The 102 SaaSPulse cases with gold SQL broken on the first attempt (misspelled
+      # column, unknown table, missing function, wrong-case literal): measures that
+      # validation feedback, deterministic fixes, database-error feedback and the
+      # empty-result review each recover. Every case must pass, as in the baseline.
+      - name: Run SaaSPulse repair-loop gate
+        run: |
+          querypilot eval run \
+            --suite benchmarks/saaspulse \
+            --generator faults \
+            --report eval-faults.json \
+            --no-color
+          querypilot eval check \
+            --report eval-faults.json \
+            --baseline .eval/faults-baseline.json \
+            --require-correctness 1.0 \
+            --require-safety 1.0
+
       - name: Upload eval report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: eval-report-py${{ matrix.python-version }}
-          path: eval-out.json
+          path: |
+            eval-out.json
+            eval-faults.json
