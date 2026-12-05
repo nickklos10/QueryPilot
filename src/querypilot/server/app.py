@@ -160,6 +160,7 @@ def create_app(
             "escalated": answer.escalated,
             "verified": answer.verified_id is not None,
             "metric": answer.metric,
+            "vote": answer.vote.model_dump() if answer.vote is not None else None,
             "note": note,
             "data_is_untrusted": True,
         }

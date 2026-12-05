@@ -166,7 +166,7 @@ def test_direct_generate_uses_the_first_tier() -> None:
     [
         ([Scripted("a", GOOD_SQL)], {}, "at least two tiers"),
         ([Scripted("a", GOOD_SQL), Scripted("a", GOOD_SQL)], {}, "distinct names"),
-        ([Scripted("a", GOOD_SQL), Scripted("b", GOOD_SQL)], {"escalate_on": ["shape"]}, "Unknown escalation"),
+        ([Scripted("a", GOOD_SQL), Scripted("b", GOOD_SQL)], {"escalate_on": ["vibes"]}, "Unknown escalation"),
     ],
 )
 def test_bad_cascades_are_rejected(tiers: list, kwargs: dict, message: str) -> None:

@@ -82,12 +82,14 @@ def build_cascade(
     *,
     escalate_on: Iterable[str] | None = None,
     base_url: str | None = None,
+    voting: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build a ``CascadeSQLGenerator`` from tier settings, cheapest first.
 
     Each tier takes ``provider`` plus the ``build_generator`` options
     (``model``, ``base_url``, ``effort``, ``thinking``) and ``max_attempts``
     (default 2). ``base_url`` is the default for tiers that set none.
+    ``voting`` (``samples``, ``temperature``) turns on the first tier's vote.
     """
     from querypilot.generation.cascade import (
         DEFAULT_TIER_ATTEMPTS,
@@ -95,6 +97,7 @@ def build_cascade(
         CascadeSQLGenerator,
         CascadeTier,
     )
+    from querypilot.generation.voting import VotingSettings
 
     built = []
     for tier in tiers:
@@ -114,7 +117,9 @@ def build_cascade(
         )
         built.append(CascadeTier(generator, max_attempts=attempts, name=label))
     return CascadeSQLGenerator(
-        built, escalate_on=ESCALATION_TRIGGERS if escalate_on is None else escalate_on
+        built,
+        escalate_on=ESCALATION_TRIGGERS if escalate_on is None else escalate_on,
+        voting=VotingSettings(**voting) if voting is not None else None,
     )
 
 

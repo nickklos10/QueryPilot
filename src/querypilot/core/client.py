@@ -44,11 +44,14 @@ from querypilot.core.types import (
     SchemaMatch,
     TableSchema,
     ValidationResult,
+    VoteSummary,
 )
 from querypilot.execution.formatter import explain_result
 from querypilot.execution.runner import execute
+from querypilot.execution.shape import SHAPE_FEEDBACK, shape_issues
 from querypilot.generation.cascade import AttemptPlan, start_attempts
 from querypilot.generation.sql_generator import DemoSQLGenerator, SQLGenerator
+from querypilot.generation.voting import Candidate, draw_samples, select_majority
 from querypilot.metrics.compiler import (
     CompiledMetric,
     MetricError,
@@ -74,6 +77,12 @@ from querypilot.verified.store import VerifiedQuery, VerifiedStore
 _EXPANDED_BUDGET_FACTOR = 4
 # Deterministic column renames per question (each one fixes one misspelled column).
 _MAX_DETERMINISTIC_REPAIRS = 3
+# How long a voting sample waits for a free generation slot.
+_VOTE_SLOT_WAIT_SECONDS = 30.0
+# What fail_over did: a vote answered, the next tier took over, or nothing more to try.
+_ANSWERED, _ESCALATED, _STOPPED = "answered", "escalated", "stopped"
+# generated, validation, result, tier
+_Answer = tuple[GeneratedSQL, ValidationResult, QueryResult, str | None]
 
 class SQLValidationError(ValueError):
     """An execution request rejected by the SQL validator."""
@@ -133,6 +142,7 @@ class QueryPilot:
         descriptions: dict[str, str] | None = None,
         sample_values: int = 0,
         schema_token_budget: int = 6000,
+        result_checks: bool = True,
         engine_kwargs: dict[str, Any] | None = None,
         verified: VerifiedStore | str | Path | None = None,
         verified_examples: int = 0,
@@ -151,6 +161,10 @@ class QueryPilot:
 
         ``metrics`` maps metric names to ``MetricDefinition``s (or dicts in the
         querypilot.yaml ``metrics:`` shape); see ``query_metric``.
+
+        ``result_checks`` turns the result-shape checks (``execution.shape``) on
+        or off: a result with an all-NULL column, duplicate rows where the
+        question asks for one per item, or join fan-out gets one review.
         """
         resolved_dialect = normalize_dialect(dialect) if dialect else dialect_from_url(database_url)
         config = QueryPilotConfig(
@@ -166,6 +180,7 @@ class QueryPilot:
             descriptions=descriptions or {},
             sample_values=sample_values,
             schema_token_budget=schema_token_budget,
+            result_checks=result_checks,
             safety_policy=safety_policy or SafetyPolicy(),
             access_policy=access_policy or AccessPolicy(),
         )
@@ -225,6 +240,7 @@ class QueryPilot:
         introspect the database again."""
         with self._schema_cache.lock:
             self._schema_cache.schema = None
+            self._schema_cache.row_counts.clear()
         clear_sample_cache(self.connector)
         return self.get_schema()
 
@@ -433,6 +449,7 @@ class QueryPilot:
                 executed=False,
                 access_policy=run.validation.access_policy if run.validation else {},
                 error=run.audit_error or run.error,
+                vote=run.vote,
                 **_tier_fields(run),
             )
             raise ValueError(run.error or "SQL validation failed: unknown validation error")
@@ -454,6 +471,7 @@ class QueryPilot:
             access_policy=validation.access_policy,
             verified_id=run.verified_id,
             metric=run.metric,
+            vote=run.vote,
             **_tier_fields(run),
         )
         return QueryPilotAnswer(
@@ -471,6 +489,7 @@ class QueryPilot:
             escalation_reason=run.escalation_reason,
             verified_id=run.verified_id,
             metric=run.metric,
+            vote=run.vote,
         )
 
     def _generate_and_run(self, question: str) -> _GenerationRun:
@@ -480,7 +499,12 @@ class QueryPilot:
         along with the outcome and per-stage timings. The attempt plan
         (``generation.cascade.start_attempts``) sets the attempt budget and, for
         a ``CascadeSQLGenerator``, moves to the next tier when a tier's budget
-        runs out on one of its escalation triggers.
+        runs out on one of its escalation triggers (after a vote, when the
+        cascade has ``voting`` and the failing tier is the first).
+
+        A result that ran but fails a result-shape check (``execution.shape``)
+        is handled like an empty one: one review, then the ``shape`` trigger,
+        with the result kept as the fallback answer.
 
         A question with a verified entry (``find_verified``) is answered with its
         SQL first; the model is called only if that SQL no longer validates or runs.
@@ -500,21 +524,31 @@ class QueryPilot:
         run.generate_ms = _elapsed_ms(started)
         run.generated = generated
         reviewed_empty = False
+        reviewed_shape = False
         expanded = False
-        # A valid query that returned no rows, kept in case a later attempt fails.
-        empty_fallback: tuple[GeneratedSQL, ValidationResult, QueryResult, str | None] | None = None
+        # A valid query that returned no rows or a flagged result, kept in case
+        # a later attempt fails (a flagged result is preferred to an empty one).
+        fallback: _Answer | None = None
 
-        def escalate(reason: str) -> bool:
-            nonlocal generated, reviewed_empty
+        def fail_over(reason: str) -> str:
+            """After a tier's failure on ``reason``: vote, escalate, or stop."""
+            nonlocal generated, reviewed_empty, reviewed_shape
+            if attempts.should_vote(reason):
+                started = time.perf_counter()
+                winner = self._vote(question, context, attempts)
+                run.generate_ms += _elapsed_ms(started)
+                if winner is not None:
+                    run.succeed(*winner, tier=attempts.label)
+                    return _ANSWERED
             if not attempts.escalate(reason):
-                return False
-            # The next tier starts afresh: it gets its own empty-result review.
-            reviewed_empty = False
+                return _STOPPED
+            # The next tier starts afresh: it gets its own reviews.
+            reviewed_empty = reviewed_shape = False
             started = time.perf_counter()
             generated = self._generate(question, context, attempts)
             run.generate_ms += _elapsed_ms(started)
             run.generated = generated
-            return True
+            return _ESCALATED
 
         while True:
             metric_error: str | None = None
@@ -552,7 +586,10 @@ class QueryPilot:
                     if run.failure is None or run.failure == "generation":
                         run.failure = "generation"
                         run.error = f"Could not generate SQL: {details}"
-                    if escalate("no_sql"):
+                    step = fail_over("no_sql")
+                    if step == _ANSWERED:
+                        return run
+                    if step == _ESCALATED:
                         continue
                     break
 
@@ -617,25 +654,36 @@ class QueryPilot:
                         outcome = "execution"
                     else:
                         run.execute_ms += _elapsed_ms(started)
-                        if result.row_count > 0:
+                        issues = self._shape_issues(question, sql, result)
+                        if result.row_count > 0 and not issues:
                             run.succeed(generated, validation, result, tier=attempts.label)
                             return run
-                        if reviewed_empty or not attempts.can_repair:
-                            empty_fallback = (generated, validation, result, attempts.label)
-                            run.failure, run.error, run.audit_error = None, None, None
-                            if escalate("empty"):
-                                continue
-                            run.succeed(generated, validation, result, tier=attempts.label)
-                            return run
-                        empty_fallback = (generated, validation, result, attempts.label)
+                        answer: _Answer = (generated, validation, result, attempts.label)
+                        fallback = _prefer(fallback, answer)
                         run.failure, run.error, run.audit_error = None, None, None
-                        reviewed_empty = True
-                        feedback = [EMPTY_RESULT_FEEDBACK]
-                        outcome = "empty"
+                        outcome = "shape" if issues else "empty"
+                        reviewed = reviewed_shape if issues else reviewed_empty
+                        if reviewed or not attempts.can_repair:
+                            step = fail_over(outcome)
+                            if step == _ANSWERED:
+                                return run
+                            if step == _ESCALATED:
+                                continue
+                            run.succeed(*fallback[:3], tier=fallback[3])
+                            return run
+                        if issues:
+                            reviewed_shape = True
+                            feedback = [SHAPE_FEEDBACK, *issues]
+                        else:
+                            reviewed_empty = True
+                            feedback = [EMPTY_RESULT_FEEDBACK]
 
             run.feedback.append(feedback)
             if not attempts.can_repair:
-                if escalate(outcome):
+                step = fail_over(outcome)
+                if step == _ANSWERED:
+                    return run
+                if step == _ESCALATED:
                     continue
                 break
 
@@ -651,20 +699,117 @@ class QueryPilot:
             run.repair_ms += _elapsed_ms(started)
             run.repair_attempts += 1
             run.generated = generated
-            if outcome == "empty" and generated.sql is not None and _same_sql(
+            if outcome in ("empty", "shape") and generated.sql is not None and _same_sql(
                 generated.sql, (sql, validation.rewritten_sql), self.config.dialect
             ):
-                # The model stands by its empty result.
-                if escalate("empty"):
+                # The model stands by its result.
+                step = fail_over(outcome)
+                if step == _ANSWERED:
+                    return run
+                if step == _ESCALATED:
                     continue
                 break
 
-        if empty_fallback is not None:
-            *answer, tier = empty_fallback
-            run.succeed(*answer, tier=tier)
+        if fallback is not None:
+            run.succeed(*fallback[:3], tier=fallback[3])
         else:
             run.tier = attempts.label
         return run
+
+    def _vote(
+        self, question: str, context: DatabaseSchema, attempts: AttemptPlan
+    ) -> tuple[GeneratedSQL, ValidationResult, QueryResult] | None:
+        """Hold the first tier's vote (``generation.voting``); the winning answer, or None.
+
+        Samples are drawn in parallel within the generation budget; each is then
+        validated and run here, one at a time, like any answer.
+        """
+        assert attempts.voting is not None
+        count = attempts.voting.samples
+        budget = self._generation_budget
+
+        def sample() -> GeneratedSQL:
+            with budget.reserve(wait=_VOTE_SLOT_WAIT_SECONDS):
+                return attempts.sample(question, context, self.config.max_rows)
+
+        drawn = draw_samples(sample, count, question=question, max_workers=budget.max_concurrent)
+        candidates = [self._judge_candidate(question, generated, attempts.label) for generated in drawn]
+        winner, agreeing = select_majority(candidates, count)
+        valid = sum(1 for candidate in candidates if candidate.rejected is None)
+        attempts.vote = VoteSummary(samples=count, valid=valid, agreeing=agreeing, selected=winner is not None)
+        self._write_audit_record(
+            operation="vote",
+            question=question,
+            sql=winner.generated.sql if winner is not None else None,
+            executed=winner is not None,
+            details=attempts.vote.model_dump(),
+            tier=attempts.label,
+        )
+        if winner is None:
+            return None
+        assert winner.validation is not None and winner.result is not None
+        return winner.generated, winner.validation, winner.result
+
+    def _judge_candidate(self, question: str, generated: GeneratedSQL, tier: str | None) -> Candidate:
+        """Validate and run one voting sample; a rejected candidate does not vote."""
+        self._write_audit_record(
+            operation="generate_sql",
+            question=question,
+            sql=generated.sql,
+            error="; ".join(generated.errors) if generated.errors else None,
+            executed=generated.sql is not None,
+            tier=tier,
+            details={"vote": True},
+        )
+        if generated.sql is None and generated.metric is not None:
+            generated, metric_error = self._compile_generated(generated)
+            if metric_error is not None:
+                return Candidate(generated, rejected="validation")
+        if generated.sql is None:
+            return Candidate(generated, rejected="no_sql")
+        validation = self.validate_sql(generated.sql)
+        if not validation.valid or validation.rewritten_sql is None:
+            return Candidate(generated, validation, rejected="validation")
+        try:
+            result = self._execute_validated(validation)
+        except ResultSizeLimitError:
+            raise
+        except Exception:  # noqa: BLE001 - a sample the database rejects does not vote
+            return Candidate(generated, validation, rejected="execution")
+        if result.row_count == 0:
+            return Candidate(generated, validation, result, rejected="empty")
+        if self._shape_issues(question, generated.sql, result):
+            return Candidate(generated, validation, result, rejected="shape")
+        return Candidate(generated, validation, result)
+
+    def _shape_issues(self, question: str, sql: str, result: QueryResult) -> list[str]:
+        """Result-shape problems (``execution.shape``); empty when checks are off or none apply."""
+        if not self.config.result_checks or result.row_count == 0:
+            return []
+        return shape_issues(
+            question, sql, result.rows, dialect=self.config.dialect, table_rows=self._table_row_count
+        )
+
+    def _table_row_count(self, table: str) -> int | None:
+        """Rows in ``table`` (as the query wrote it) that this client may read, row filters
+        applied; cached until ``refresh_schema``. None when it cannot be counted."""
+        cache = self._schema_cache
+        key = table
+        if key in cache.row_counts:
+            return cache.row_counts[key]
+        count: int | None = None
+        validation = self.validator.validate(f"SELECT COUNT(*) AS n FROM {table}", self.get_schema())
+        if validation.valid and validation.rewritten_sql is not None:
+            try:
+                rows = execute(self.connector, validation.rewritten_sql).rows
+            except Exception:  # noqa: BLE001 - an uncountable table is not checked
+                rows = []
+            if rows:
+                value = next(iter(rows[0].values()), None)
+                count = int(value) if isinstance(value, (int, float)) else None
+        with cache.lock:
+            cache.row_counts[key] = count
+        return count
 
     def _compile_generated(self, generated: GeneratedSQL) -> tuple[GeneratedSQL, str | None]:
         """``generated`` with its metric request compiled to SQL, or the reason it could not be."""
@@ -835,6 +980,8 @@ class _SchemaCache:
 
     def __init__(self) -> None:
         self.schema: DatabaseSchema | None = None
+        # Table row counts for the fan-out check (execution.shape), keyed by the table as queried.
+        self.row_counts: dict[str, int | None] = {}
         self.lock = threading.Lock()
 
 
@@ -878,6 +1025,10 @@ class _GenerationRun:
     def escalation_reason(self) -> str | None:
         return self.attempts.escalation_reason if self.attempts else None
 
+    @property
+    def vote(self) -> VoteSummary | None:
+        return self.attempts.vote if self.attempts else None
+
     def succeed(
         self,
         generated: GeneratedSQL,
@@ -910,6 +1061,13 @@ def _repair_validation(validation: ValidationResult, feedback: list[str]) -> Val
             "access_policy": {},
         }
     )
+
+
+def _prefer(current: _Answer | None, candidate: _Answer) -> _Answer:
+    """The fallback to keep: the latest answer, unless it is empty and the kept one has rows."""
+    if current is not None and candidate[2].row_count == 0 and current[2].row_count > 0:
+        return current
+    return candidate
 
 
 def _tier_fields(run: _GenerationRun) -> dict[str, Any]:

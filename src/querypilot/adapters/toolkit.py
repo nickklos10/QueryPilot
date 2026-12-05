@@ -393,6 +393,8 @@ class QueryPilotToolkit:
             payload["tier"] = answer.tier
         if answer.verified_id is not None:
             payload["verified"] = True
+        if answer.vote is not None and answer.vote.selected:
+            payload["vote"] = f"{answer.vote.agreeing} of {answer.vote.samples} samples agreed"
         _add_note(payload, row_note)
         return _with_note_last(payload)
 

@@ -197,8 +197,10 @@ def run_matrix(
     return MatrixResult(reports=reports, leaderboard=board)
 
 
-def build_spec_generator(spec: AnySpec, base_url: str | None = None) -> Any:
-    """Build the generator a parsed ``--generators`` entry names."""
+def build_spec_generator(
+    spec: AnySpec, base_url: str | None = None, *, voting: dict[str, Any] | None = None
+) -> Any:
+    """Build the generator a parsed ``--generators`` entry names (``voting``: cascades only)."""
     if isinstance(spec, CascadeSpec):
         return build_cascade(
             [
@@ -212,6 +214,7 @@ def build_spec_generator(spec: AnySpec, base_url: str | None = None) -> Any:
                 for tier in spec.tiers
             ],
             base_url=base_url,
+            voting=voting,
         )
     return build_generator(
         spec.provider,

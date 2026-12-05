@@ -96,6 +96,22 @@ class OpenAISQLGenerator:
     def generate(self, question: str, schema: DatabaseSchema, max_rows: int) -> GeneratedSQL:
         return self._create(question, build_sql_generation_prompt(question, schema, max_rows))
 
+    def sample(
+        self, question: str, schema: DatabaseSchema, max_rows: int, *, temperature: float
+    ) -> GeneratedSQL:
+        """A voting candidate: ``generate`` at ``temperature`` where the model accepts one.
+
+        GPT-5 and later reasoning models reject ``temperature``; they are sampled
+        at their default, which already varies between calls.
+        """
+        prompt = build_sql_generation_prompt(question, schema, max_rows)
+        return self._create(question, prompt, temperature=temperature if self._takes_temperature else None)
+
+    @property
+    def _takes_temperature(self) -> bool:
+        match = _OPENAI_FAMILY.match(self.model)
+        return match is not None and int(match.group(1)) < 5
+
     def repair(
         self,
         question: str,
@@ -113,7 +129,9 @@ class OpenAISQLGenerator:
         )
         return self._create(question, prompt)
 
-    def _create(self, question: str, prompt: SQLGenerationPrompt) -> GeneratedSQL:
+    def _create(
+        self, question: str, prompt: SQLGenerationPrompt, *, temperature: float | None = None
+    ) -> GeneratedSQL:
         explicit = supports_explicit_cache_breakpoints(self.model)
         request: dict[str, Any] = {
             "model": self.model,
@@ -126,6 +144,8 @@ class OpenAISQLGenerator:
             # breakpoint, and do not write the per-call request (it would be
             # billed at the write rate and never reused).
             request["prompt_cache_options"] = {"mode": "explicit"}
+        if temperature is not None:
+            request["temperature"] = temperature
         response = self.client.responses.create(**request)
         return _generated_from_text(question, _extract_openai_text(response))
 
@@ -196,16 +216,25 @@ class OpenAICompatibleSQLGenerator(OpenAISQLGenerator):
         self.model = model
         self.max_output_tokens = max_output_tokens
 
-    def _create(self, question: str, prompt: SQLGenerationPrompt) -> GeneratedSQL:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            max_tokens=self.max_output_tokens,
-            response_format={"type": "json_object"},
-            messages=[
+    @property
+    def _takes_temperature(self) -> bool:
+        return True
+
+    def _create(
+        self, question: str, prompt: SQLGenerationPrompt, *, temperature: float | None = None
+    ) -> GeneratedSQL:
+        request: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_output_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
                 {"role": "system", "content": prompt.instructions},
                 {"role": "user", "content": prompt.user_prompt},
             ],
-        )
+        }
+        if temperature is not None:
+            request["temperature"] = temperature
+        response = self.client.chat.completions.create(**request)
         return _generated_from_text(question, _extract_chat_completion_text(response))
 
 

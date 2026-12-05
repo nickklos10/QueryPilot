@@ -36,5 +36,8 @@ class QueryPilotConfig(BaseModel):
     sample_values: int = Field(default=0, ge=0)
     # Above roughly this many prompt tokens of schema, only relevant tables are sent.
     schema_token_budget: int = Field(default=6000, ge=0)
+    # Result-shape checks (all-NULL columns, duplicate rows, join fan-out): a flagged
+    # result gets one review and escalates a cascade on the shape trigger.
+    result_checks: bool = True
     safety_policy: SafetyPolicy = Field(default_factory=SafetyPolicy)
     access_policy: AccessPolicy = Field(default_factory=AccessPolicy)

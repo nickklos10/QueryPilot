@@ -193,6 +193,7 @@ def _latency_cost_lines(report: SuiteReport) -> list[str]:
         *_cascade_lines(report),
         *_verified_lines(report),
         *_metric_lines(report),
+        *_vote_lines(report),
     ]
 
 
@@ -203,6 +204,15 @@ def _metric_lines(report: SuiteReport) -> list[str]:
     return [
         (f"  metrics layer         {report.metric_answers} answered through a metric "
         f"({rate}{report.metric_correct} correct)")
+    ]
+
+
+def _vote_lines(report: SuiteReport) -> list[str]:
+    if report.votes_held is None:
+        return []
+    return [
+        (f"  voting                {report.votes_held} votes held, {report.vote_answers} answered "
+         f"by a majority ({report.vote_correct} correct)")
     ]
 
 

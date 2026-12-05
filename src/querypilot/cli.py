@@ -617,6 +617,23 @@ def _add_eval_run_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--vote",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "With --cascade: before escalating past the first tier, draw N fresh samples "
+            "from it and keep the result a majority agrees on (multi-sample voting)."
+        ),
+    )
+    parser.add_argument(
+        "--vote-temperature",
+        type=float,
+        default=0.7,
+        metavar="T",
+        help="Sampling temperature for --vote where the model accepts one (default 0.7).",
+    )
+    parser.add_argument(
         "--verified",
         default=None,
         metavar="PATH",
@@ -715,6 +732,8 @@ def _eval_run(args: argparse.Namespace) -> int:
     generator_name = args.generator
     model_name = args.model
     try:
+        if args.vote is not None and not args.cascade:
+            raise ValueError("--vote applies only with --cascade.")
         if args.cascade:
             generator = _cascade_from_arg(args)
             generator_name, model_name = "cascade", generator.model
@@ -801,7 +820,12 @@ def _cascade_from_arg(args: argparse.Namespace):
         raise ValueError(str(exc)) from exc
     if len(specs) != 1 or not isinstance(specs[0], CascadeSpec):
         raise ValueError("--cascade takes one cascade: two or more tiers joined by '>'.")
-    return build_spec_generator(specs[0], args.base_url)
+    voting = None
+    if args.vote is not None:
+        if args.vote < 2:
+            raise ValueError("--vote needs at least 2 samples.")
+        voting = {"samples": args.vote, "temperature": args.vote_temperature}
+    return build_spec_generator(specs[0], args.base_url, voting=voting)
 
 
 def _load_runnable_suite(args: argparse.Namespace, *, per_db_dirs: bool = False):

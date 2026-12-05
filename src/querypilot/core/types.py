@@ -156,6 +156,18 @@ class SchemaMatch(BaseModel):
     reason: str
 
 
+class VoteSummary(BaseModel):
+    """A multi-sample vote (``generation.voting``) held after the cascade's first tier failed."""
+
+    # Candidates drawn, candidates whose result counted, and the largest group
+    # that agreed on one result.
+    samples: int
+    valid: int
+    agreeing: int
+    # True when the largest group was a majority and its answer was used.
+    selected: bool
+
+
 class GeneratedSQL(BaseModel):
     question: str
     sql: str | None
@@ -222,3 +234,5 @@ class QueryPilotAnswer(BaseModel):
     verified_id: int | None = None
     # The named metric that answered the question (compiled to ``sql``), if any.
     metric: str | None = None
+    # The multi-sample vote held after the cascade's first tier failed, if any.
+    vote: VoteSummary | None = None
