@@ -272,7 +272,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rate even on a cache hit, so the instructions never reached the cache on the
   default `gpt-6.2-sol`. The schema stays in a user message (database comments
   and stored values are data), and the developer and schema messages are
-  byte-identical across questions and repairs.
+  byte-identical across questions and repairs. On GPT-5.6 and later the
+  schema block also carries an explicit `prompt_cache_breakpoint`, and the
+  request sets `prompt_cache_options: {"mode": "explicit"}`. OpenAI only
+  stores a cache entry where a write ends, and its implicit breakpoint falls
+  after the question. Without the marker, a live 65-case run on `gpt-6.2-sol`
+  read 0 tokens from the cache, wrote every prompt at 1.25x input, and cost
+  more than no caching would have. Older models get no cache options, since
+  they do not support explicit breakpoints.
 - The ask loop's wider-schema retry (after a "no SQL" answer on a pruned
   schema) now runs at most once per question instead of repeating with the
   same context.
