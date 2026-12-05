@@ -1,7 +1,9 @@
 name: eval-model
 
 # SaaSPulse against real models: a single Haiku generator (the repair loop with a
-# model's own mistakes) and the Haiku-to-Sonnet cascade with a 3-sample vote.
+# model's own mistakes) and the Haiku-to-Sonnet cascade with a 3-sample vote, each on
+# the precise questions and on the same questions phrased the way a business user
+# asks them (no column names or storage literals), where models actually slip.
 # It calls the Anthropic API (well under a dollar a run), so it runs only when
 # generation, validation or the benchmark changes, on main, and by hand; never
 # for forks, which have no API key.
@@ -14,6 +16,7 @@ on:
       - "src/querypilot/schema/**"
       - "src/querypilot/evals/**"
       - "benchmarks/saaspulse/**"
+      - "benchmarks/saaspulse_natural/**"
       - ".eval/model-*.json"
       - ".github/workflows/eval-model.yml"
   push:
@@ -44,8 +47,16 @@ jobs:
       matrix:
         include:
           - name: haiku
+            suite: benchmarks/saaspulse
+            args: --generator anthropic --model claude-haiku-5-5
+          - name: haiku-natural
+            suite: benchmarks/saaspulse_natural/natural.yaml
             args: --generator anthropic --model claude-haiku-5-5
           - name: cascade-vote
+            suite: benchmarks/saaspulse
+            args: --cascade anthropic:claude-haiku-5-5@nothink>anthropic:claude-sonnet-5-5 --vote 3
+          - name: cascade-vote-natural
+            suite: benchmarks/saaspulse_natural/natural.yaml
             args: --cascade anthropic:claude-haiku-5-5@nothink>anthropic:claude-sonnet-5-5 --vote 3
     name: model (${{ matrix.name }})
     steps:
@@ -84,10 +95,11 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           RUN_ARGS: ${{ matrix.args }}
+          SUITE: ${{ matrix.suite }}
         run: |
           # shellcheck disable=SC2086 # RUN_ARGS is a list of flags
           querypilot eval run \
-            --suite benchmarks/saaspulse \
+            --suite "$SUITE" \
             $RUN_ARGS \
             --workers 4 \
             --report "eval-${{ matrix.name }}.json" \
