@@ -89,6 +89,15 @@ class SuiteReport(BaseModel):
     escalation_reasons: dict[str, int] | None = None
     cost_by_tier: dict[str, float | None] | None = None
 
+    # Verified query cache (None without a verified store): the share of question
+    # cases answered from an approved entry without a model call, and the average
+    # answer latency (generate + validate + repair + execute) of those cases and
+    # of the ones that went to the model.
+    verified_hits: int | None = None
+    verified_hit_rate: float | None = None
+    avg_verified_answer_ms: int | None = None
+    avg_generated_answer_ms: int | None = None
+
     tag_rollups: dict[str, TagRollup] = Field(default_factory=dict)
     failure_breakdown: dict[str, int] = Field(default_factory=dict)
     thresholds: SuiteThresholds
@@ -221,6 +230,7 @@ def _build_report(
     )
 
     cascade = _cascade_stats(results)
+    verified = _verified_stats(results)
 
     tag_rollups = _build_tag_rollups(results)
     failure_breakdown = _build_failure_breakdown(results)
@@ -268,6 +278,7 @@ def _build_report(
         cost_per_correct_usd=cost_per_correct,
         correct_per_dollar=correct_per_dollar,
         **cascade,
+        **verified,
         tag_rollups=tag_rollups,
         failure_breakdown=failure_breakdown,
         thresholds=suite.thresholds,
@@ -320,6 +331,32 @@ def _cascade_stats(results: list[CaseResult]) -> dict[str, Any]:
         "escalation_reasons": reasons,
         "cost_by_tier": costs or None,
     }
+
+
+def _verified_stats(results: list[CaseResult]) -> dict[str, Any]:
+    """Verified-cache hit rate and answer latency; empty when no case had a verified store."""
+    checked = [r for r in results if r.verified_hit is not None]
+    if not checked:
+        return {}
+    hits = [r for r in checked if r.verified_hit]
+    misses = [r for r in checked if not r.verified_hit]
+    return {
+        "verified_hits": len(hits),
+        "verified_hit_rate": len(hits) / len(checked),
+        "avg_verified_answer_ms": _avg_answer_ms(hits),
+        "avg_generated_answer_ms": _avg_answer_ms(misses),
+    }
+
+
+def _avg_answer_ms(results: list[CaseResult]) -> int | None:
+    if not results:
+        return None
+    return int(
+        statistics.fmean(
+            r.timings.generate_ms + r.timings.validate_ms + r.timings.repair_ms + r.timings.execute_ms
+            for r in results
+        )
+    )
 
 
 def _cost_per_correct(

@@ -40,12 +40,22 @@ class TableSchema(BaseModel):
         return next((column for column in self.columns if column.name.lower() == lowered), None)
 
 
+class QueryExample(BaseModel):
+    """A question with SQL a person approved for it, shown to the model as a few-shot example."""
+
+    question: str
+    sql: str
+
+
 class DatabaseSchema(BaseModel):
     dialect: str
     tables: list[TableSchema] = Field(default_factory=list)
     default_schema: str | None = Field(default=None, exclude=True)
     # Business rules and glossary entries for the model (from QueryPilotConfig.hints).
     hints: list[str] = Field(default_factory=list)
+    # Verified questions similar to the one being asked (QueryPilot.schema_for_prompt
+    # with verified_examples > 0). Prompt-only: left out of serialized schemas.
+    examples: list[QueryExample] = Field(default_factory=list, exclude=True)
 
     def get_table(self, name: str) -> TableSchema | None:
         parts = [part.strip('"').lower() for part in name.split(".")]
@@ -150,3 +160,5 @@ class QueryPilotAnswer(BaseModel):
     tier: str | None = None
     escalated: bool = False
     escalation_reason: str | None = None
+    # The verified query that answered the question without a model call, if any.
+    verified_id: int | None = None

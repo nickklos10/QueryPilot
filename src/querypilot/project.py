@@ -44,6 +44,14 @@ class GeneratorSettings(BaseModel):
     escalate_on: list[str] | None = None
 
 
+class VerifiedSettings(BaseModel):
+    # SQLite file of approved question/SQL pairs (`querypilot verified add/import/approve`).
+    # Unset: no verified cache.
+    path: str | None = None
+    # Similar approved pairs added to the prompt as few-shot examples (0: off).
+    examples: int = Field(default=0, ge=0, le=10)
+
+
 class ProjectConfig(BaseModel):
     database_url: str | None = None
     dialect: str | None = None
@@ -58,6 +66,7 @@ class ProjectConfig(BaseModel):
     schema_token_budget: int = Field(default=6000, ge=0)
     access_policy: AccessPolicy | None = None
     generator: GeneratorSettings = Field(default_factory=GeneratorSettings)
+    verified: VerifiedSettings = Field(default_factory=VerifiedSettings)
 
 
 def find_config(start: str | Path | None = None) -> Path | None:
@@ -145,6 +154,9 @@ def connect_project(config: ProjectConfig, **overrides: Any):
         raise ValueError("No database URL: set database_url in querypilot.yaml, pass --db, or set QUERYPILOT_DATABASE_URL.")
     if "generator" not in kwargs:
         kwargs["generator"] = build_generator(config.generator)
+    if "verified" not in kwargs and config.verified.path:
+        kwargs["verified"] = config.verified.path
+        kwargs.setdefault("verified_examples", config.verified.examples)
     return QueryPilot.connect(**kwargs)
 
 

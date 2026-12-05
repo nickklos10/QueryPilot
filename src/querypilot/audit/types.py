@@ -43,6 +43,8 @@ class QueryAuditRecord(BaseModel):
     tier: str | None = None
     escalated: bool | None = None
     escalation_reason: str | None = None
+    # The verified query served (ask) or turned down (verified_query) for the question.
+    verified_id: int | None = None
 
     @classmethod
     def create(

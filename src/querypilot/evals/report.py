@@ -191,7 +191,23 @@ def _latency_cost_lines(report: SuiteReport) -> list[str]:
         f"  estimated cost        ${report.estimated_cost_usd:.4f}",
         f"  cost per correct      {_cost_per_correct_text(report)}",
         *_cascade_lines(report),
+        *_verified_lines(report),
     ]
+
+
+def _verified_lines(report: SuiteReport) -> list[str]:
+    if report.verified_hit_rate is None:
+        return []
+    checked = sum(1 for r in report.case_results if r.verified_hit is not None)
+    line = (
+        f"  verified cache        {report.verified_hit_rate * 100:.1f}% hit "
+        f"({report.verified_hits} of {checked}, no model call)"
+    )
+    if report.avg_verified_answer_ms is not None:
+        line += f"; answers {report.avg_verified_answer_ms} ms avg"
+        if report.avg_generated_answer_ms is not None:
+            line += f" vs {report.avg_generated_answer_ms} ms generated"
+    return [line]
 
 
 def _cache_lines(report: SuiteReport) -> list[str]:

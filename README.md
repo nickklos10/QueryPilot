@@ -424,6 +424,35 @@ You can also build a cascade in code with `CascadeSQLGenerator([CascadeTier(chea
 
 To measure a cascade against a single model, use `eval run --cascade anthropic:claude-haiku-5-5>anthropic:claude-sonnet-5-5`, or add the same `>` form as an `eval matrix` entry. The report shows the escalation rate, the escalations by trigger, and the cost and answer count for each tier.
 
+### Verified queries
+
+Questions your team has already answered correctly don't need a model. A verified query store keeps approved question/SQL pairs in a SQLite file:
+
+```yaml
+verified:
+  path: .querypilot/verified.db
+  examples: 0        # similar approved pairs added to the prompt as few-shot examples
+```
+
+```bash
+querypilot verified add --question "Top customers by revenue" \
+    --sql "SELECT customer_name, revenue FROM customers ORDER BY revenue DESC"
+querypilot verified import --audit-jsonl audit.jsonl        # successful asks, proposed for review
+querypilot verified import --trace-chains recovered.jsonl  # from `trace doctor --export-replay`
+querypilot verified list --status proposed
+querypilot verified approve 3 4                            # or --all
+```
+
+`add` and `approve` validate the SQL with your full configuration first, and record who approved it, when, and a fingerprint of every table it reads (column names and types). Imports propose only successful, unmasked `ask` records with rows, and nothing is served until it is approved.
+
+- **Exact hit:** a question that matches an approved one, ignoring case, whitespace and punctuation, is answered with the stored SQL and no model call. The SQL still goes through validation, the access policy (blocked columns, row filters, masking) and execution. If it no longer validates or runs, the question goes to the model and a `verified_query` audit record says why. Answers and `ask` audit records carry `verified_id`.
+- **Near hit:** with `examples: N`, the N approved questions closest to the one asked are added to the prompt, after the cached schema block. Similarity comes from a local hashed n-gram embedding, so it costs nothing per call; pass `VerifiedStore(path, embedder=...)` to use another one. Few-shot examples stay off by default until they are measured on the hard suite.
+- **Staleness:** when a table an entry reads changes, the entry is stale. Stale entries are used only as examples, never served directly; `verified list` marks them and `verified approve ID` refreshes them. Entries that read a table the access policy hides are neither served nor shown.
+- **Tools:** with a store configured, the toolkit and the MCP server add `find_verified_query` (read-only). It returns the approved SQL for the exact question, if any, and the closest approved questions.
+- **Evals:** `eval replay --verified PATH --fixture-db ...` turns approved, fresh entries into a suite with their SQL as gold. `eval run --verified PATH` answers from the store, and the report shows the hit rate and the latency of cached answers next to generated ones.
+
+In code: `QueryPilot.connect(url, verified="verified.db", verified_examples=3)`, plus `querypilot.verified.add_verified(qp, store, question, sql)`.
+
 ### Local / open models
 
 Any OpenAI-compatible endpoint — [Ollama](https://ollama.com), vLLM, LM Studio,

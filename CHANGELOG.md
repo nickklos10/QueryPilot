@@ -8,6 +8,23 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Verified query cache.** `VerifiedStore` keeps approved question/SQL
+  pairs in SQLite, with who approved each one, when, and a fingerprint of every
+  table it reads. A question that matches an approved one (ignoring case,
+  whitespace and punctuation) is answered with its SQL and no model call; the
+  SQL still goes through validation, the access policy and execution, and the
+  model takes over if it fails (audited as `verified_query`). Entries whose
+  tables changed are stale and never served directly. With `verified_examples`
+  (off by default), the closest approved pairs, found with a local hashed
+  n-gram embedding, are added to the prompt as few-shot examples. New
+  `querypilot verified add|import|list|approve|remove` commands (`import`
+  reads audit JSONL or `trace doctor --export-replay` chains and proposes
+  entries for review), a `verified:` section in `querypilot.yaml`, a
+  read-only `find_verified_query` tool in the toolkit and MCP server,
+  `eval replay --verified` (approved entries as gold) and `eval run --verified`.
+  `QueryPilotAnswer` and `QueryAuditRecord` gain `verified_id`; `CaseResult`
+  gains `verified_hit`; `SuiteReport` gains `verified_hits`,
+  `verified_hit_rate`, `avg_verified_answer_ms` and `avg_generated_answer_ms`.
 - **Prompt caching.** The generation prompt is split into a stable prefix
   (instructions, schema, business rules) and a per-call request (question,
   previous SQL, feedback). `AnthropicSQLGenerator` sends the schema as a
