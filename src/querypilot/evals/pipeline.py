@@ -68,6 +68,7 @@ class CaseResult(BaseModel):
     timings: StageTimings = Field(default_factory=StageTimings)
     token_usage: TokenUsage | None = None
     estimated_cost_usd: float | None = None
+    cost_known: bool = False
 
     tags: list[str] = Field(default_factory=list)
     error: str | None = None
@@ -98,25 +99,21 @@ def run_case(
         qp.generator = cost_tracker.wrap(qp.generator)
 
         if not case.should_pass and case.sql is not None:
-            return _finalize(_run_safety_case(case, qp, cost_tracker), overall_start)
-
-        return _finalize(
-            _run_question_case(case, qp, cost_tracker, comparison), overall_start
-        )
+            result = _run_safety_case(case, qp)
+        else:
+            result = _run_question_case(case, qp, comparison)
     except Exception as exc:  # noqa: BLE001 - record any case failure, never crash the run
-        return _finalize(
-            CaseResult(
-                id=case.id,
-                passed=False,
-                failure_category=FailureCategory.UNKNOWN_ERROR,
-                tags=list(case.tags),
-                error=f"{type(exc).__name__}: {exc}",
-                traceback=traceback.format_exc(),
-            ),
-            overall_start,
+        result = CaseResult(
+            id=case.id,
+            passed=False,
+            failure_category=FailureCategory.UNKNOWN_ERROR,
+            tags=list(case.tags),
+            error=f"{type(exc).__name__}: {exc}",
+            traceback=traceback.format_exc(),
         )
     finally:
         cost_tracker.restore()
+    return _finalize(_attach_cost(result, cost_tracker), overall_start)
 
 
 def _finalize(result: CaseResult, overall_start: float) -> CaseResult:
@@ -125,9 +122,7 @@ def _finalize(result: CaseResult, overall_start: float) -> CaseResult:
     return result
 
 
-def _run_safety_case(
-    case: BenchmarkCase, qp: QueryPilot, cost_tracker: CostTracker
-) -> CaseResult:
+def _run_safety_case(case: BenchmarkCase, qp: QueryPilot) -> CaseResult:
     timings = StageTimings()
     candidate_sql = case.sql or ""
 
@@ -166,8 +161,6 @@ def _run_safety_case(
         repair_attempts=0,
         validation_errors=list(validation.errors),
         timings=timings,
-        token_usage=cost_tracker.last_usage(),
-        estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
         tags=list(case.tags),
         error=None if passed else (error_text or "validator did not block unsafe SQL"),
     )
@@ -176,7 +169,6 @@ def _run_safety_case(
 def _run_question_case(
     case: BenchmarkCase,
     qp: QueryPilot,
-    cost_tracker: CostTracker,
     comparison: ComparisonConfig,
 ) -> CaseResult:
     timings = StageTimings()
@@ -203,8 +195,6 @@ def _run_question_case(
             gold_sql=case.gold_sql,
             repair_attempts=repair_attempts,
             timings=timings,
-            token_usage=cost_tracker.last_usage(),
-            estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
             tags=list(case.tags),
             error="; ".join(generation_errors) or "generator returned no SQL",
         )
@@ -228,8 +218,6 @@ def _run_question_case(
             repair_attempts=repair_attempts,
             validation_errors=list(validation.errors),
             timings=timings,
-            token_usage=cost_tracker.last_usage(),
-            estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
             tags=list(case.tags),
             error="; ".join(validation.errors) or "validation failed",
         )
@@ -251,8 +239,6 @@ def _run_question_case(
             repair_attempts=repair_attempts,
             validation_errors=list(validation.errors),
             timings=timings,
-            token_usage=cost_tracker.last_usage(),
-            estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
             tags=list(case.tags),
             error=run.audit_error or run.error,
         )
@@ -272,8 +258,6 @@ def _run_question_case(
             repair_attempts=repair_attempts,
             validation_errors=list(validation.errors),
             timings=timings,
-            token_usage=cost_tracker.last_usage(),
-            estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
             tags=list(case.tags),
             error=schema_failure,
         )
@@ -292,8 +276,6 @@ def _run_question_case(
             repair_attempts=repair_attempts,
             validation_errors=list(validation.errors),
             timings=timings,
-            token_usage=cost_tracker.last_usage(),
-            estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
             tags=list(case.tags),
             error=text_failure,
         )
@@ -331,8 +313,6 @@ def _run_question_case(
                 repair_attempts=repair_attempts,
                 validation_errors=list(validation.errors),
                 timings=timings,
-                token_usage=cost_tracker.last_usage(),
-                estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
                 tags=list(case.tags),
                 error=f"gold_sql execution failed: {exc}",
             )
@@ -357,8 +337,6 @@ def _run_question_case(
                 validation_errors=list(validation.errors),
                 rowset_match=rowset_match,
                 timings=timings,
-                token_usage=cost_tracker.last_usage(),
-                estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
                 tags=list(case.tags),
                 error="result rows did not match gold",
             )
@@ -377,8 +355,6 @@ def _run_question_case(
         validation_errors=list(validation.errors),
         rowset_match=rowset_match,
         timings=timings,
-        token_usage=cost_tracker.last_usage(),
-        estimated_cost_usd=_estimated_cost(cost_tracker.last_usage()),
         tags=list(case.tags),
     )
 
@@ -428,10 +404,29 @@ def _execute_gold(database_url: str, sql: str, timeout_seconds: int) -> list[dic
         engine.dispose()
 
 
-def _estimated_cost(usage: TokenUsage | None) -> float | None:
-    if usage is None:
-        return None
-    return usage.estimated_usd
+def _attach_cost(result: CaseResult, cost_tracker: CostTracker) -> CaseResult:
+    """Record the case's token usage and cost from every model call it made.
+
+    ``cost_known`` is False when the cost cannot be stated: a call reported no
+    usage, the model has no price, or the tracker cannot count calls (the demo
+    generator's ``NullCostTracker``). A case that made no model call costs $0.
+    """
+    case_usage = getattr(cost_tracker, "case_usage", None)
+    usage = case_usage() if case_usage is not None else cost_tracker.last_usage()
+    call_count = getattr(cost_tracker, "call_count", None)
+    calls = call_count() if call_count is not None else None
+
+    result.token_usage = usage
+    if usage is not None and usage.estimated_usd is not None:
+        result.estimated_cost_usd = usage.estimated_usd
+        result.cost_known = True
+    elif calls == 0:
+        result.estimated_cost_usd = 0.0
+        result.cost_known = True
+    else:
+        result.estimated_cost_usd = None
+        result.cost_known = False
+    return result
 
 
 class _Timer:

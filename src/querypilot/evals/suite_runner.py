@@ -62,6 +62,15 @@ class SuiteReport(BaseModel):
     total_completion_tokens: int
     estimated_cost_usd: float
 
+    # Cost per correct answer counts every case's cost (failures cost money too)
+    # against the cases whose result matched gold. Both are None when any
+    # case's cost is unknown (see ``CaseResult.cost_known``), so a partial sum
+    # is never presented as the price of a correct answer.
+    correct_answers: int = 0
+    cost_unknown_cases: int = 0
+    cost_per_correct_usd: float | None = None
+    correct_per_dollar: float | None = None
+
     tag_rollups: dict[str, TagRollup] = Field(default_factory=dict)
     failure_breakdown: dict[str, int] = Field(default_factory=dict)
     thresholds: SuiteThresholds
@@ -185,6 +194,13 @@ def _build_report(
         6,
     )
 
+    cost_unknown_cases = sum(1 for r in results if not r.cost_known)
+    cost_per_correct, correct_per_dollar = _cost_per_correct(
+        total_cost=estimated_cost,
+        correct=correctness_passed,
+        cost_unknown_cases=cost_unknown_cases,
+    )
+
     tag_rollups = _build_tag_rollups(results)
     failure_breakdown = _build_failure_breakdown(results)
     threshold_violations = _check_thresholds(
@@ -224,12 +240,31 @@ def _build_report(
         total_prompt_tokens=total_prompt,
         total_completion_tokens=total_completion,
         estimated_cost_usd=estimated_cost,
+        correct_answers=correctness_passed,
+        cost_unknown_cases=cost_unknown_cases,
+        cost_per_correct_usd=cost_per_correct,
+        correct_per_dollar=correct_per_dollar,
         tag_rollups=tag_rollups,
         failure_breakdown=failure_breakdown,
         thresholds=suite.thresholds,
         threshold_violations=threshold_violations,
         case_results=results,
     )
+
+
+def _cost_per_correct(
+    *, total_cost: float, correct: int, cost_unknown_cases: int
+) -> tuple[float | None, float | None]:
+    """Return ``(cost_per_correct_usd, correct_per_dollar)``.
+
+    Unknown when any case's cost is unknown. Cost per correct is undefined with
+    no correct answers; correct per dollar is undefined when the run was free.
+    """
+    if cost_unknown_cases:
+        return None, None
+    per_correct = round(total_cost / correct, 6) if correct else None
+    per_dollar = round(correct / total_cost, 3) if total_cost > 0 else None
+    return per_correct, per_dollar
 
 
 def _materialize_case(suite: BenchmarkSuite, case: BenchmarkCase) -> BenchmarkCase:

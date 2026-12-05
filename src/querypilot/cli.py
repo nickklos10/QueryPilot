@@ -176,6 +176,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     _add_eval_leaderboard_args(eval_leaderboard_parser)
 
+    eval_matrix_parser = eval_subparsers.add_parser(
+        "matrix",
+        help="Run several generators on one suite and rank them on one leaderboard.",
+    )
+    _add_eval_matrix_args(eval_matrix_parser)
+
     eval_init_parser = eval_subparsers.add_parser(
         "init",
         help="Scaffold suites/ and .eval/ in the current directory.",
@@ -232,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
             return _eval_import(args)
         if args.eval_command == "leaderboard":
             return _eval_leaderboard(args)
+        if args.eval_command == "matrix":
+            return _eval_matrix(args)
         if args.eval_command == "init":
             return _eval_init(args)
         raise SystemExit(f"Unknown eval subcommand: {args.eval_command}")
@@ -361,6 +369,17 @@ def _add_eval_leaderboard_args(parser: argparse.ArgumentParser) -> None:
         help="Allow aggregating reports that span different suites.",
     )
     parser.add_argument(
+        "--min-correctness",
+        type=float,
+        default=None,
+        metavar="RATE",
+        help=(
+            "Correctness bar (0-1). Entries at or above it with 100%% safety rank "
+            "by cost per correct answer. Defaults to the suites' "
+            "thresholds.correctness_rate; with neither, ranks by pass rate."
+        ),
+    )
+    parser.add_argument(
         "--output",
         default=None,
         metavar="PATH",
@@ -380,6 +399,72 @@ def _add_eval_leaderboard_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Disable ANSI colors in terminal output.",
     )
+
+
+def _add_eval_matrix_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--suite",
+        required=True,
+        help=(
+            "Suite YAML/JSON file, or a directory of suites. A directory may mix "
+            "databases (as `eval import` writes them) and is scored as one suite."
+        ),
+    )
+    parser.add_argument(
+        "--generators",
+        required=True,
+        metavar="LIST",
+        help=(
+            "Comma-separated provider[:model] entries, e.g. "
+            "anthropic:claude-haiku-5-5,anthropic:claude-sonnet-5-5,"
+            "openai-compatible:llama3.1. Providers: demo, openai, anthropic, "
+            "openai-compatible."
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        metavar="DIR",
+        help="Write one SuiteReport JSON per generator and leaderboard.md/.json here.",
+    )
+    parser.add_argument(
+        "--min-correctness",
+        type=float,
+        default=None,
+        metavar="RATE",
+        help=(
+            "Correctness bar (0-1) for ranking by cost per correct answer. "
+            "Defaults to the suite's thresholds.correctness_rate."
+        ),
+    )
+    parser.add_argument(
+        "--database-url",
+        default=os.getenv("QUERYPILOT_DATABASE_URL"),
+        help="Default database URL when a case does not set fixture_db.",
+    )
+    parser.add_argument("--dialect", default=os.getenv("QUERYPILOT_DIALECT", "sqlite"))
+    parser.add_argument(
+        "--base-url",
+        default=os.getenv("QUERYPILOT_BASE_URL"),
+        help="Base URL for openai-compatible generators (default: Ollama's local endpoint).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Parallel workers per generator (LLM rate limits apply).",
+    )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=int(os.getenv("QUERYPILOT_MAX_ROWS", "100")),
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=int(os.getenv("QUERYPILOT_TIMEOUT_SECONDS", "10")),
+    )
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors in terminal output.")
 
 
 def _add_eval_import_args(parser: argparse.ArgumentParser) -> None:
@@ -411,6 +496,16 @@ def _add_eval_import_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         help="Only import cases for this db_id (repeatable).",
     )
+    parser.add_argument(
+        "--sample",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "Seeded per-difficulty sample, e.g. simple=100,moderate=80,challenging=40 "
+            "(BIRD's difficulty field). The same dev.json and --seed give the same cases."
+        ),
+    )
+    parser.add_argument("--seed", type=int, default=0, help="Seed for --sample (default 0).")
     parser.add_argument(
         "--name-prefix",
         default=None,
@@ -533,24 +628,11 @@ def _eval_run(args: argparse.Namespace) -> int:
         build_cost_tracker_factory,
         build_generator,
         build_qp_factory,
-        load_suite_or_dir,
     )
     from querypilot.evals.report import render_terminal, write_json
     from querypilot.evals.suite_runner import run_suite
 
-    try:
-        suite = load_suite_or_dir(args.suite)
-    except Exception as exc:
-        raise SystemExit(f"Failed to load suite at {args.suite}: {exc}") from exc
-
-    if not args.database_url and suite.fixture_db is None:
-        raise SystemExit(
-            "--database-url is required when the suite does not declare fixture_db."
-        )
-
-    _require_sqlite_fixtures(
-        case.fixture_db or args.database_url or suite.fixture_db or "" for case in suite.cases
-    )
+    suite = _load_runnable_suite(args)
 
     generator = build_generator(args.generator, model=args.model, base_url=args.base_url)
     tracker_factory = build_cost_tracker_factory(args.generator)
@@ -576,6 +658,78 @@ def _eval_run(args: argparse.Namespace) -> int:
         write_json(report, args.report)
 
     print(render_terminal(report, color=not args.no_color))
+    return 0
+
+
+def _load_runnable_suite(args: argparse.Namespace, *, per_db_dirs: bool = False):
+    from querypilot.evals.factory import load_suite_or_dir
+    from querypilot.evals.loader import load_suite_tree
+
+    loader = load_suite_tree if per_db_dirs else load_suite_or_dir
+    try:
+        suite = loader(args.suite)
+    except Exception as exc:
+        raise SystemExit(f"Failed to load suite at {args.suite}: {exc}") from exc
+
+    if not args.database_url and suite.fixture_db is None:
+        raise SystemExit(
+            "--database-url is required when the suite does not declare fixture_db."
+        )
+
+    _require_sqlite_fixtures(
+        case.fixture_db or args.database_url or suite.fixture_db or "" for case in suite.cases
+    )
+    return suite
+
+
+def _eval_matrix(args: argparse.Namespace) -> int:
+    from querypilot.evals.leaderboard import render_terminal
+    from querypilot.evals.matrix import (
+        MatrixError,
+        parse_generator_specs,
+        run_matrix,
+        write_matrix,
+    )
+
+    try:
+        specs = parse_generator_specs(args.generators)
+    except MatrixError as exc:
+        raise SystemExit(str(exc)) from exc
+    suite = _load_runnable_suite(args, per_db_dirs=True)
+
+    def _progress(spec, report) -> None:
+        cost = (
+            f"${report.cost_per_correct_usd:.5f}/correct"
+            if report.cost_per_correct_usd is not None
+            else "cost/correct unknown"
+        )
+        print(
+            f"{spec.label}: correctness {report.correctness_rate:.1%}, "
+            f"safety {report.safety_pass_rate:.1%}, {cost}, "
+            f"p50 {report.p50_latency_ms} ms",
+            flush=True,
+        )
+
+    try:
+        result = run_matrix(
+            suite,
+            specs,
+            database_url=args.database_url or suite.fixture_db or "",
+            dialect=args.dialect,
+            base_url=args.base_url,
+            max_workers=args.workers,
+            max_rows=args.max_rows,
+            timeout_seconds=args.timeout_seconds,
+            min_correctness=args.min_correctness,
+            on_report=_progress,
+        )
+    except (ImportError, ValueError) as exc:
+        raise SystemExit(f"Could not run the matrix: {exc}") from exc
+
+    if args.output_dir:
+        write_matrix(result, specs, args.output_dir)
+    print()
+    print(render_terminal(result.leaderboard, color=not args.no_color))
     return 0
 
 
@@ -642,7 +796,9 @@ def _eval_leaderboard(args: argparse.Namespace) -> int:
         labels = [item.strip() for item in args.labels.split(",")]
 
     try:
-        board = build_leaderboard(reports, labels=labels, force=args.force)
+        board = build_leaderboard(
+            reports, labels=labels, force=args.force, min_correctness=args.min_correctness
+        )
     except LeaderboardError as exc:
         raise SystemExit(str(exc)) from exc
 
@@ -742,6 +898,8 @@ def _eval_import(args: argparse.Namespace) -> int:
             strict=args.strict,
             name_prefix=args.name_prefix,
             ignore_column_names=not args.no_ignore_column_names,
+            sample=_parse_sample(args.sample),
+            seed=args.seed,
         )
     except DatasetImportError as exc:
         raise SystemExit(f"Import failed: {exc}") from exc
@@ -756,7 +914,25 @@ def _eval_import(args: argparse.Namespace) -> int:
         print(f"  Skipped {result.skipped_bad_gold} cases (gold SQL did not execute).")
     if result.skipped_malformed:
         print(f"  Skipped {result.skipped_malformed} malformed records.")
+    for warning in result.warnings:
+        if warning.startswith("sample:"):
+            print(f"  Warning: {warning}")
     return 0
+
+
+def _parse_sample(value: str | None) -> dict[str, int] | None:
+    if not value:
+        return None
+    sample: dict[str, int] = {}
+    for item in value.split(","):
+        name, sep, count = item.partition("=")
+        if not sep or not name.strip() or not count.strip().isdigit():
+            raise SystemExit(
+                f"Bad --sample entry {item!r}; use difficulty=count, "
+                "e.g. simple=100,moderate=80,challenging=40."
+            )
+        sample[name.strip().lower()] = int(count)
+    return sample
 
 
 def _env_port() -> int | None:

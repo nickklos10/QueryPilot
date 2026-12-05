@@ -8,6 +8,27 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`querypilot eval matrix` and cost per correct answer.** `eval matrix --suite
+  ... --generators provider[:model],...` runs several generators on one suite and
+  writes one leaderboard (`--output-dir` adds a report JSON per generator and
+  `leaderboard.md`/`.json`). `SuiteReport` and `LeaderboardEntry` gain
+  `cost_per_correct_usd` and `correct_per_dollar` (plus `correct_answers` and
+  `cost_unknown_cases`); they are `null`, not zero, when any case's usage or
+  price is unknown. With a correctness bar (`--min-correctness` on `eval
+  matrix` and `eval leaderboard`, else the suite's
+  `thresholds.correctness_rate`), the leaderboard ranks entries that reach it
+  with 100% safety by cost per correct answer; without one, ranking is
+  unchanged.
+- **Reproducible dataset samples and multi-database suites.** `eval import
+  --sample simple=100,moderate=80,challenging=40 --seed N` imports a seeded
+  per-difficulty sample, replacing candidates whose gold SQL fails so quotas
+  are met. Imported cases are tagged with their difficulty. `load_suite_tree`
+  (used by `eval matrix`) scores a directory of per-database suites as one
+  suite.
+- **Weekly BIRD run.** `.github/workflows/bird-weekly.yml` imports the hard BIRD
+  sample and runs Haiku 5.5 and Sonnet 5.5 through `eval matrix` on a schedule,
+  posting the leaderboard to the run summary.
+- Pricing for Claude Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5.
 - **`querypilot trace` and `querypilot hooks`.** Observe and improve the SQL agents
   run through MCP and connector tools that QueryPilot cannot proxy, starting with
   Palantir Foundry's `run_sql_query_on_foundry_dataset` in Claude Code. Any other
@@ -185,6 +206,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Eval cost counted only the last model call of each case, so repairs and the
+  empty-result review were free in reports. Cases now sum every call
+  (`CostTracker.case_usage`, recorded in `TokenUsage.calls`).
+- With `eval run --workers` above 1, cost trackers sharing one generator
+  recorded each other's calls, and a finished case could stop recording for the
+  cases still running. Calls are now recorded per worker thread.
 - `MODEL_PRICING` in `querypilot.evals.cost` predated the 2026 model lineup, so
   hosted models such as `gpt-5.4-nano` silently estimated **$0** cost —
   corrupting the benchmark's cost-per-query headline. Refreshed the table

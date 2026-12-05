@@ -92,6 +92,58 @@ def load_suite_dir(path: str | Path) -> BenchmarkSuite:
     )
 
 
+def load_suite_tree(path: str | Path) -> BenchmarkSuite:
+    """Load a suite file, or a directory of suites that may use different databases.
+
+    ``eval import`` writes one suite per database. Unlike ``load_suite_dir``,
+    this merges them into one suite by pinning each case to its own suite's
+    ``fixture_db`` and ``fixture_dialect``, so a whole imported dataset scores
+    as one report. Thresholds and comparison settings must still match, since
+    they apply to the merged suite as a whole. The merged suite is named after
+    the directory.
+    """
+    target = Path(path)
+    if not target.is_dir():
+        return load_suite(target)
+    suite_dir = target.resolve()
+    suite_files = sorted(
+        p for p in suite_dir.iterdir() if p.suffix.lower() in {".yaml", ".yml", ".json"}
+    )
+    if not suite_files:
+        raise SuiteLoadError(f"No .yaml/.yml/.json suite files found in: {suite_dir}")
+
+    sub_suites = [load_suite(suite_file) for suite_file in suite_files]
+    head, *rest = sub_suites
+    for sub, sub_path in zip(rest, suite_files[1:]):
+        _require_dir_match(head, suite_files[0], sub, sub_path, "thresholds")
+        _require_dir_match(head, suite_files[0], sub, sub_path, "comparison")
+
+    merged_cases: list[BenchmarkCase] = []
+    seen_ids: set[str] = set()
+    for sub in sub_suites:
+        for case in sub.cases:
+            if case.id in seen_ids:
+                raise SuiteLoadError(
+                    f"Duplicate case id across suite directory {suite_dir}: {case.id!r}"
+                )
+            seen_ids.add(case.id)
+            merged_cases.append(
+                case.model_copy(
+                    update={
+                        "fixture_db": sub.resolved_fixture_db(case),
+                        "fixture_dialect": sub.resolved_fixture_dialect(case),
+                    }
+                )
+            )
+
+    return BenchmarkSuite(
+        name=suite_dir.name,
+        thresholds=head.thresholds,
+        comparison=head.comparison,
+        cases=merged_cases,
+    )
+
+
 def _require_dir_match(
     head: BenchmarkSuite,
     head_path: Path,

@@ -1,0 +1,110 @@
+name: bird-weekly
+
+# Runs the hard BIRD sample through the model matrix once a week. It calls the
+# Anthropic API, so it runs on a schedule (and by hand), never on pull requests.
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bird-weekly
+  cancel-in-progress: false
+
+env:
+  BIRD_URL: https://bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip
+  # 100 simple / 80 moderate / 40 challenging, seeded: the same cases every week.
+  BIRD_SAMPLE: simple=100,moderate=80,challenging=40
+  BIRD_SEED: "20261021"
+  GENERATORS: anthropic:claude-haiku-5-5,anthropic:claude-sonnet-5-5
+
+jobs:
+  bird:
+    # Forks have no API key; don't spend their minutes on a run that can't work.
+    if: github.repository == 'nickklos10/QueryPilot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package
+        run: pip install -e ".[eval,anthropic]"
+
+      - name: Require the API key
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::Set the ANTHROPIC_API_KEY repository secret to run the BIRD suite."
+            exit 1
+          fi
+
+      - name: Restore BIRD dev set
+        id: bird-cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ runner.temp }}/bird
+          key: bird-dev-${{ env.BIRD_URL }}
+
+      - name: Download BIRD dev set
+        if: steps.bird-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bird"
+          curl -fsSL --retry 3 "$BIRD_URL" -o "$RUNNER_TEMP/bird-dev.zip"
+          unzip -q "$RUNNER_TEMP/bird-dev.zip" -d "$RUNNER_TEMP/bird"
+          rm "$RUNNER_TEMP/bird-dev.zip"
+          # The databases ship as a zip inside the zip.
+          inner=$(find "$RUNNER_TEMP/bird" -name dev_databases.zip | head -n 1)
+          if [ -n "$inner" ]; then
+            unzip -q "$inner" -d "$(dirname "$inner")"
+            rm "$inner"
+          fi
+
+      - name: Import the hard BIRD sample
+        run: |
+          dataset=$(dirname "$(find "$RUNNER_TEMP/bird" -name dev.json -not -path '*/__MACOSX/*' | head -n 1)")
+          querypilot eval import \
+            --format bird \
+            --dataset "$dataset" \
+            --output "$RUNNER_TEMP/suites/bird_hard" \
+            --sample "$BIRD_SAMPLE" \
+            --seed "$BIRD_SEED"
+
+      - name: Run the model matrix
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          querypilot eval matrix \
+            --suite "$RUNNER_TEMP/suites/bird_hard" \
+            --generators "$GENERATORS" \
+            --output-dir bird-results \
+            --workers 4 \
+            --max-rows 100000 \
+            --timeout-seconds 60 \
+            --no-color
+
+      - name: Publish the leaderboard
+        if: always()
+        run: |
+          if [ -f bird-results/leaderboard.md ]; then
+            { echo "## BIRD hard sample"; echo; cat bird-results/leaderboard.md; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bird-weekly-${{ github.run_id }}
+          path: bird-results/
+          if-no-files-found: ignore

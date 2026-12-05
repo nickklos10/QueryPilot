@@ -528,3 +528,91 @@ def test_null_cost_tracker_silent(recwarn: pytest.WarningsRecorder) -> None:
 
     assert tracker.last_usage() is None
     assert not [w for w in recwarn if "pricing entry" in str(w.message)]
+
+
+def _sequence_generator(model: str, responses: list[_FakeResponse]) -> Any:
+    class _Seq:
+        def __init__(self) -> None:
+            self._iter = iter(responses)
+
+        def create(self, *args: Any, **kwargs: Any) -> _FakeResponse:
+            return next(self._iter)
+
+    class _Client:
+        def __init__(self) -> None:
+            self.messages = _Seq()
+
+    class _Gen:
+        def __init__(self) -> None:
+            self.client = _Client()
+            self.model = model
+
+    return _Gen()
+
+
+def test_case_usage_sums_all_calls_since_reset() -> None:
+    generator = _sequence_generator(
+        "claude-sonnet-5-5",
+        [
+            _FakeResponse(usage=_FakeUsage(input_tokens=1000, output_tokens=100)),
+            _FakeResponse(usage=_FakeUsage(input_tokens=2000, output_tokens=200)),
+        ],
+    )
+    tracker = AnthropicCostTracker()
+    tracker.wrap(generator)
+    generator.client.messages.create()
+    generator.client.messages.create()
+
+    usage = tracker.case_usage()
+
+    assert tracker.call_count() == 2
+    assert usage is not None
+    assert usage.calls == 2
+    assert usage.prompt_tokens == 3000
+    assert usage.completion_tokens == 300
+    assert usage.estimated_usd == pytest.approx(3 * 0.002 + 0.3 * 0.010)
+    # last_usage still reports only the final call.
+    assert tracker.last_usage().prompt_tokens == 2000
+
+
+def test_case_usage_cost_is_unknown_when_any_call_lacks_usage() -> None:
+    generator = _sequence_generator(
+        "claude-haiku-5-5",
+        [_FakeResponse(usage=_FakeUsage(input_tokens=1000, output_tokens=100)), _FakeResponse()],
+    )
+    tracker = AnthropicCostTracker()
+    tracker.wrap(generator)
+    generator.client.messages.create()
+    generator.client.messages.create()
+
+    usage = tracker.case_usage()
+
+    assert usage is not None
+    assert usage.prompt_tokens == 1000
+    assert usage.estimated_usd is None
+
+
+def test_case_usage_is_none_and_zero_calls_before_any_call() -> None:
+    tracker = AnthropicCostTracker()
+    tracker.wrap(_sequence_generator("claude-haiku-5-5", []))
+
+    assert tracker.case_usage() is None
+    assert tracker.call_count() == 0
+
+
+def test_local_tracker_case_usage_is_free() -> None:
+    response = _FakeResponse(usage=_FakeChatUsage(prompt_tokens=10, completion_tokens=5))
+    generator = _FakeLocalGenerator(model="gpt-5.5", response=response)
+    tracker = LocalCostTracker()
+    tracker.wrap(generator)
+    generator.call_create()
+
+    usage = tracker.case_usage()
+
+    assert usage is not None
+    assert usage.estimated_usd == 0.0
+
+
+def test_claude_5_5_models_are_priced() -> None:
+    assert estimate_usd("claude-haiku-5-5", 1_000_000, 1_000_000) == pytest.approx(0.60)
+    assert estimate_usd("claude-sonnet-5-5", 1_000_000, 1_000_000) == pytest.approx(12.0)

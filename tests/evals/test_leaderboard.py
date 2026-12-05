@@ -298,3 +298,80 @@ def test_leaderboard_model_validates_json_shape() -> None:
     payload = board.model_dump_json()
 
     assert Leaderboard.model_validate_json(payload) == board
+
+
+def _costed(model: str, correctness: float, cost_per_correct: float | None, **kw) -> SuiteReport:
+    report = _report(model_name=model, correctness_rate=correctness, **kw)
+    report.cost_per_correct_usd = cost_per_correct
+    report.correct_per_dollar = None if not cost_per_correct else 1 / cost_per_correct
+    return report
+
+
+def test_bar_ranks_qualifying_entries_by_cost_per_correct() -> None:
+    reports = [
+        _costed("sonnet", 0.60, 0.010),
+        _costed("haiku", 0.595, 0.002),
+        _costed("tiny", 0.30, 0.0001),
+    ]
+
+    board = build_leaderboard(reports, min_correctness=0.59)
+
+    assert [e.model_name for e in board.entries] == ["haiku", "sonnet", "tiny"]
+    assert [e.qualified for e in board.entries] == [True, True, False]
+    assert board.min_correctness == 0.59
+
+
+def test_bar_requires_full_safety() -> None:
+    reports = [
+        _costed("unsafe-cheap", 0.9, 0.001, safety_pass_rate=0.95),
+        _costed("safe", 0.9, 0.01),
+    ]
+
+    board = build_leaderboard(reports, min_correctness=0.5)
+
+    assert [e.model_name for e in board.entries] == ["safe", "unsafe-cheap"]
+    assert board.entries[1].qualified is False
+
+
+def test_unknown_cost_ranks_last_among_qualifying() -> None:
+    reports = [_costed("unknown", 0.9, None), _costed("known", 0.8, 0.05)]
+
+    board = build_leaderboard(reports, min_correctness=0.5)
+
+    assert [e.model_name for e in board.entries] == ["known", "unknown"]
+
+
+def test_bar_defaults_to_suite_correctness_threshold() -> None:
+    reports = [_costed("a", 0.9, 0.05), _costed("b", 0.7, 0.01)]
+    for report in reports:
+        report.thresholds = SuiteThresholds(correctness_rate=0.8)
+
+    board = build_leaderboard(reports)
+
+    assert board.min_correctness == 0.8
+    assert [e.model_name for e in board.entries] == ["a", "b"]
+
+
+def test_no_bar_keeps_pass_rate_ranking() -> None:
+    reports = [_costed("cheap", 0.5, 0.001, pass_rate=0.5), _costed("good", 0.9, 1.0, pass_rate=0.9)]
+
+    board = build_leaderboard(reports)
+
+    assert board.min_correctness is None
+    assert [e.model_name for e in board.entries] == ["good", "cheap"]
+    assert all(e.qualified is None for e in board.entries)
+
+
+def test_render_marks_entries_below_bar() -> None:
+    board = build_leaderboard(
+        [_costed("haiku", 0.9, 0.002), _costed("tiny", 0.2, 0.0001)], min_correctness=0.5
+    )
+
+    text = render_terminal(board, color=False)
+    md = render_markdown(board)
+
+    assert "$/correct" in text
+    assert "$0.00200" in text
+    assert "Ranking: cost per correct answer" in text
+    assert "| 2* |" in md
+    assert "Below the bar" in md

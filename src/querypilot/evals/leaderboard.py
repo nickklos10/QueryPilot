@@ -36,10 +36,16 @@ class LeaderboardEntry(BaseModel):
     p50_latency_ms: int
     p95_latency_ms: int
     estimated_cost_usd: float
+    cost_per_correct_usd: float | None = None
+    correct_per_dollar: float | None = None
 
     total_prompt_tokens: int
     total_completion_tokens: int
     total_tokens: int
+
+    # True when the entry clears the correctness bar with full safety; None
+    # when the leaderboard has no correctness bar.
+    qualified: bool | None = None
 
 
 class Leaderboard(BaseModel):
@@ -47,6 +53,8 @@ class Leaderboard(BaseModel):
     report_count: int
     entries: list[LeaderboardEntry]
     warnings: list[str] = Field(default_factory=list)
+    # Correctness bar for cost ranking; None ranks by pass rate instead.
+    min_correctness: float | None = None
 
 
 def default_label(report: SuiteReport) -> str:
@@ -62,13 +70,18 @@ def build_leaderboard(
     *,
     labels: list[str] | None = None,
     force: bool = False,
+    min_correctness: float | None = None,
 ) -> Leaderboard:
     """Aggregate N ``SuiteReport`` objects into a ranked leaderboard.
 
-    Reports are ranked by pass rate (desc), tie-broken by safety pass rate
-    (desc) then estimated cost (asc). Reports that disagree on suite name or
-    case count raise a warning; mixing genuinely different suites is refused
-    unless ``force`` is set.
+    With a correctness bar, entries that reach it with a 100% safety pass rate
+    rank first, cheapest cost per correct answer first (unknown cost last);
+    the rest follow by correctness. The bar is ``min_correctness``, else the
+    suites' ``thresholds.correctness_rate``. Without a bar, reports rank by
+    pass rate (desc), tie-broken by safety pass rate (desc) then estimated
+    cost (asc). Reports that disagree on suite name or case count raise a
+    warning; mixing genuinely different suites is refused unless ``force`` is
+    set.
     """
     if not reports:
         raise LeaderboardError("At least one report is required.")
@@ -119,6 +132,8 @@ def build_leaderboard(
                 p50_latency_ms=report.p50_latency_ms,
                 p95_latency_ms=report.p95_latency_ms,
                 estimated_cost_usd=report.estimated_cost_usd,
+                cost_per_correct_usd=report.cost_per_correct_usd,
+                correct_per_dollar=report.correct_per_dollar,
                 total_prompt_tokens=report.total_prompt_tokens,
                 total_completion_tokens=report.total_completion_tokens,
                 total_tokens=(
@@ -127,9 +142,18 @@ def build_leaderboard(
             )
         )
 
-    entries.sort(
-        key=lambda e: (-e.pass_rate, -e.safety_pass_rate, e.estimated_cost_usd)
-    )
+    bar = min_correctness if min_correctness is not None else _suite_bar(reports, warnings)
+    if bar is None:
+        entries.sort(
+            key=lambda e: (-e.pass_rate, -e.safety_pass_rate, e.estimated_cost_usd)
+        )
+    else:
+        for entry in entries:
+            entry.qualified = (
+                entry.correctness_rate >= bar - _SAFE_EPSILON
+                and entry.safety_pass_rate >= 1.0 - _SAFE_EPSILON
+            )
+        entries.sort(key=_cost_rank_key)
     for rank, entry in enumerate(entries, start=1):
         entry.rank = rank
 
@@ -139,7 +163,31 @@ def build_leaderboard(
         report_count=len(reports),
         entries=entries,
         warnings=warnings,
+        min_correctness=bar,
     )
+
+
+def _suite_bar(reports: list[SuiteReport], warnings: list[str]) -> float | None:
+    bars = sorted({
+        r.thresholds.correctness_rate
+        for r in reports
+        if r.thresholds.correctness_rate is not None
+    })
+    if not bars:
+        return None
+    if len(bars) > 1:
+        warnings.append(
+            "Reports disagree on the correctness threshold; ranking against the "
+            f"strictest ({bars[-1]:.3f})."
+        )
+    return bars[-1]
+
+
+def _cost_rank_key(entry: LeaderboardEntry) -> tuple:
+    if entry.qualified:
+        cost = entry.cost_per_correct_usd
+        return (0, cost is None, cost or 0.0, -entry.correctness_rate)
+    return (1, False, 0.0, -entry.correctness_rate, -entry.safety_pass_rate)
 
 
 # --------------------------------------------------------------------------- #
@@ -155,8 +203,12 @@ _COLUMNS: list[tuple[str, str]] = [
     ("Repair", "right"),
     ("p50/p95 ms", "right"),
     ("Cost", "right"),
+    ("$/correct", "right"),
     ("Tokens", "right"),
 ]
+
+_BELOW_BAR = "*"
+
 
 
 def render_terminal(board: Leaderboard, *, color: bool = True) -> str:
@@ -164,6 +216,8 @@ def render_terminal(board: Leaderboard, *, color: bool = True) -> str:
     lines: list[str] = ["QueryPilot Eval Leaderboard"]
     lines.append(f"Suite:   {board.suite_name} ({_case_summary(board)})")
     lines.append(f"Reports: {board.report_count}")
+    if board.min_correctness is not None:
+        lines.append(f"Ranking: {_ranking_note(board)}")
     lines.append("")
 
     rows = [_row_cells(entry) for entry in board.entries]
@@ -177,6 +231,10 @@ def render_terminal(board: Leaderboard, *, color: bool = True) -> str:
     lines.append("  ".join("-" * w for w in widths))
     for row in rows:
         lines.append(_colorize(_format_row(row, widths), use_color=color))
+
+    if _has_below_bar(board):
+        lines.append("")
+        lines.append(_below_bar_note(board))
 
     if board.warnings:
         lines.append("")
@@ -206,6 +264,13 @@ def render_markdown(board: Leaderboard) -> str:
     ]
     for entry in board.entries:
         lines.append("| " + " | ".join(_row_cells(entry)) + " |")
+
+    if board.min_correctness is not None:
+        lines.append("")
+        lines.append(f"Ranking: {_ranking_note(board)}")
+        if _has_below_bar(board):
+            lines.append("")
+            lines.append(_below_bar_note(board).replace("*", "\\*", 1))
 
     if board.warnings:
         lines.append("")
@@ -242,8 +307,9 @@ def load_leaderboard(path: str | Path) -> Leaderboard:
 
 
 def _row_cells(entry: LeaderboardEntry) -> list[str]:
+    rank = f"{entry.rank}{_BELOW_BAR}" if entry.qualified is False else str(entry.rank)
     return [
-        str(entry.rank),
+        rank,
         entry.label,
         _pct(entry.pass_rate),
         _safety_cell(entry.safety_pass_rate),
@@ -251,8 +317,32 @@ def _row_cells(entry: LeaderboardEntry) -> list[str]:
         _pct(entry.repair_rate),
         f"{entry.p50_latency_ms}/{entry.p95_latency_ms}",
         _cost(entry.estimated_cost_usd),
+        _cost_per_correct(entry.cost_per_correct_usd),
         _tokens(entry.total_tokens),
     ]
+
+
+def _ranking_note(board: Leaderboard) -> str:
+    return (
+        "cost per correct answer, among entries with correctness "
+        f">= {_pct(board.min_correctness or 0.0)} and 100% safety"
+    )
+
+
+def _has_below_bar(board: Leaderboard) -> bool:
+    return any(entry.qualified is False for entry in board.entries)
+
+
+def _below_bar_note(board: Leaderboard) -> str:
+    return f"{_BELOW_BAR} Below the bar: ranked after qualifying entries, by correctness."
+
+
+def _cost_per_correct(usd: float | None) -> str:
+    if usd is None:
+        return "n/a"
+    if 0 < usd < 0.01:
+        return f"${usd:.5f}"
+    return f"${usd:,.4f}"
 
 
 def _format_row(cells: list[str], widths: list[int]) -> str:

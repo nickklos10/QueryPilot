@@ -420,3 +420,102 @@ def test_cli_eval_import_strict_exits(tmp_path: Path) -> None:
                 "--strict",
             ]
         )
+
+
+def _build_bird_with_difficulty(root: Path) -> Path:
+    """Two BIRD databases, 30 records across three difficulties, two bad golds."""
+    for db_id in ("financial", "school"):
+        _make_sqlite(
+            root / "dev_databases" / db_id / f"{db_id}.sqlite",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);"
+            "INSERT INTO t VALUES (1, 10), (2, 20);",
+        )
+    records = []
+    for i in range(30):
+        difficulty = ("simple", "moderate", "challenging")[i % 3]
+        bad = i in (0, 1)  # one simple and one moderate gold fail to execute
+        records.append(
+            {
+                "db_id": ("financial", "school")[i % 2],
+                "question": f"Question {i}",
+                "SQL": "SELECT missing FROM t" if bad else f"SELECT v + {i} FROM t",
+                "evidence": "",
+                "difficulty": difficulty,
+            }
+        )
+    (root / "dev.json").write_text(json.dumps(records), encoding="utf-8")
+    return root
+
+
+def _imported_ids(output: Path) -> list[str]:
+    return sorted(case.id for path in output.glob("*.yaml") for case in load_suite(path).cases)
+
+
+def test_sample_takes_seeded_quota_per_difficulty(tmp_path: Path) -> None:
+    root = _build_bird_with_difficulty(tmp_path / "bird")
+    sample = {"simple": 4, "moderate": 3, "challenging": 2}
+
+    first = import_dataset(root, tmp_path / "a", sample=sample, seed=7)
+    import_dataset(root, tmp_path / "b", sample=sample, seed=7)
+    other = import_dataset(root, tmp_path / "c", sample=sample, seed=8)
+
+    assert first.imported_cases == 9
+    assert first.skipped_bad_gold <= 2
+    ids = _imported_ids(tmp_path / "a")
+    assert ids == _imported_ids(tmp_path / "b")
+    assert ids != _imported_ids(tmp_path / "c") or other.imported_cases != 9
+    cases = [c for p in (tmp_path / "a").glob("*.yaml") for c in load_suite(p).cases]
+    counts = {d: sum(1 for c in cases if d in c.tags) for d in sample}
+    assert counts == sample
+    # Cases stay in dev.json order inside each per-db suite.
+    for path in (tmp_path / "a").glob("*.yaml"):
+        suite_ids = [c.id for c in load_suite(path).cases]
+        assert suite_ids == sorted(suite_ids)
+
+
+def test_sample_warns_when_a_quota_cannot_be_met(tmp_path: Path) -> None:
+    root = _build_bird_with_difficulty(tmp_path / "bird")
+
+    result = import_dataset(root, tmp_path / "out", sample={"challenging": 50})
+
+    assert result.imported_cases == 10
+    assert any("imported 10 of 50 'challenging'" in w for w in result.warnings)
+
+
+def test_sample_cli_flag(tmp_path: Path, capsys) -> None:
+    from querypilot.cli import main as cli_main
+
+    root = _build_bird_with_difficulty(tmp_path / "bird")
+    out = tmp_path / "out"
+
+    exit_code = cli_main(
+        [
+            "eval", "import", "--dataset", str(root), "--output", str(out),
+            "--sample", "simple=2,moderate=2", "--seed", "3",
+        ]
+    )
+
+    assert exit_code == 0
+    assert len(_imported_ids(out)) == 4
+    with pytest.raises(SystemExit, match="Bad --sample entry"):
+        cli_main(["eval", "import", "--dataset", str(root), "--output", str(out), "--sample", "simple"])
+
+
+def test_suite_tree_merges_per_db_suites_into_one(tmp_path: Path) -> None:
+    from querypilot.evals.loader import load_suite_tree
+
+    root = _build_bird_with_difficulty(tmp_path / "bird")
+    out = tmp_path / "out"
+    import_dataset(root, out, sample={"challenging": 4}, seed=1)
+
+    suite = load_suite_tree(out)
+
+    assert suite.name == "out"
+    assert suite.fixture_db is None
+    assert len(suite.cases) == 4
+    assert {c.fixture_db.rsplit("/", 1)[-1] for c in suite.cases} <= {
+        "financial.sqlite",
+        "school.sqlite",
+    }
+    with pytest.raises(SuiteLoadError):
+        load_suite_dir(out)  # the strict loader still refuses mixed databases
