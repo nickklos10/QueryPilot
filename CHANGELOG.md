@@ -232,6 +232,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **OpenAI pricing moved to the GPT-6.x lineup.** `MODEL_PRICING` carries the
+  Standard-tier prices for `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra` and
+  `gpt-6.1-sol` (as of 2026-12-04); the GPT-5.x entries, no longer quoted on
+  OpenAI's pricing page, are dropped and now cost $0 with the unknown-model
+  warning. `CACHE_PRICING` gains OpenAI rows: cache reads bill at 0.05x input
+  (0.1x on `gpt-6-astra`) instead of the full input price, and cache writes at
+  1.25x (the default 30-minute lifetime). `OpenAICostTracker` now reads
+  `input_tokens_details.cache_write_tokens`. The default OpenAI model for
+  `OpenAISQLGenerator` (was `gpt-5.1`) and `eval run --generator openai` (was
+  `gpt-4o-mini`) is now `gpt-6.2-sol`, since neither old default had a price.
 - Generation prompts now put the schema and business rules before the
   question (previously the question came first), and the "reviewing a previous
   attempt" instruction moved from a repair-only system-prompt suffix into the

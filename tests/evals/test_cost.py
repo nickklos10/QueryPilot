@@ -146,7 +146,7 @@ def test_local_tracker_reports_zero_cost_even_on_pricing_collision(
     # A local model named like a hosted one must still cost $0 (no MODEL_PRICING
     # lookup) and must not emit an unknown-model warning.
     response = _FakeResponse(usage=_FakeChatUsage(prompt_tokens=1000, completion_tokens=1000))
-    generator = _FakeLocalGenerator(model="gpt-5.4", response=response)
+    generator = _FakeLocalGenerator(model="gpt-6.2-sol", response=response)
     tracker = LocalCostTracker()
     tracker.wrap(generator)
 
@@ -220,10 +220,9 @@ def test_null_cost_tracker_wrap_returns_same_generator() -> None:
 
 
 def test_openai_tracker_extracts_usage_after_call() -> None:
-    # Token counts mirror the real gpt-5.4-nano run that reported $0 before the
-    # 2026 lineup was priced.
+    # Token counts mirror a real eval run that reported $0 before its model was priced.
     response = _FakeResponse(usage=_FakeUsage(input_tokens=841, output_tokens=263))
-    generator = _FakeOpenAIGenerator(model="gpt-5.4-nano", response=response)
+    generator = _FakeOpenAIGenerator(model="gpt-6.2-sol", response=response)
     tracker = OpenAICostTracker()
     tracker.wrap(generator)
 
@@ -234,8 +233,8 @@ def test_openai_tracker_extracts_usage_after_call() -> None:
         prompt_tokens=841,
         completion_tokens=263,
         total_tokens=1104,
-        model="gpt-5.4-nano",
-        estimated_usd=round(841 / 1000 * 0.0002 + 263 / 1000 * 0.00125, 6),
+        model="gpt-6.2-sol",
+        estimated_usd=round(841 / 1000 * 0.002 + 263 / 1000 * 0.010, 6),
     )
     assert usage.estimated_usd is not None and usage.estimated_usd > 0
 
@@ -279,7 +278,7 @@ def test_openai_tracker_handles_unknown_model_with_no_pricing() -> None:
 
 def test_openai_tracker_reset_clears_history() -> None:
     response = _FakeResponse(usage=_FakeUsage(input_tokens=1, output_tokens=1))
-    generator = _FakeOpenAIGenerator(model="gpt-5.4-nano", response=response)
+    generator = _FakeOpenAIGenerator(model="gpt-6.2-sol", response=response)
     tracker = OpenAICostTracker()
     tracker.wrap(generator)
 
@@ -310,7 +309,7 @@ def test_openai_tracker_keeps_only_last_response() -> None:
             self.client = _MultiClient(responses)
             self.model = model
 
-    generator = _MultiGen(model="gpt-5.4-nano", responses=[first, second])
+    generator = _MultiGen(model="gpt-6.2-sol", responses=[first, second])
     tracker = OpenAICostTracker()
     tracker.wrap(generator)
 
@@ -374,11 +373,11 @@ def test_estimate_usd_returns_none_when_model_is_none() -> None:
 
 
 def test_estimate_usd_openai_new_model_arithmetic() -> None:
-    # gpt-5.4-nano: $0.20 / $1.25 per 1M tokens -> 0.0002 / 0.00125 per 1K.
-    cost_usd = estimate_usd("gpt-5.4-nano", 841, 263)
+    # gpt-6.2-sol: $2 / $10 per 1M tokens -> 0.002 / 0.010 per 1K.
+    cost_usd = estimate_usd("gpt-6.2-sol", 841, 263)
 
-    assert cost_usd == round(841 / 1000 * 0.0002 + 263 / 1000 * 0.00125, 6)
-    assert cost_usd == pytest.approx(0.000497)
+    assert cost_usd == round(841 / 1000 * 0.002 + 263 / 1000 * 0.010, 6)
+    assert cost_usd == pytest.approx(0.004312)
 
 
 def test_estimate_usd_anthropic_new_model_arithmetic() -> None:
@@ -390,8 +389,8 @@ def test_estimate_usd_anthropic_new_model_arithmetic() -> None:
 
 
 def test_estimate_usd_resolves_dated_openai_snapshot_to_family() -> None:
-    dated = estimate_usd("gpt-5.4-nano-2026-03-17", 1000, 1000)
-    family = estimate_usd("gpt-5.4-nano", 1000, 1000)
+    dated = estimate_usd("gpt-6.2-sol-2026-11-01", 1000, 1000)
+    family = estimate_usd("gpt-6.2-sol", 1000, 1000)
 
     assert dated is not None
     assert dated == family
@@ -408,13 +407,13 @@ def test_estimate_usd_resolves_dated_anthropic_snapshot_to_family() -> None:
 
 
 def test_estimate_usd_prefix_fallback_prefers_longest_family() -> None:
-    # A dated gpt-5.4-mini snapshot must resolve to gpt-5.4-mini, not gpt-5.4.
-    resolved = estimate_usd("gpt-5.4-mini-2026-01-01", 1000, 1000)
-    mini = estimate_usd("gpt-5.4-mini", 1000, 1000)
-    base = estimate_usd("gpt-5.4", 1000, 1000)
+    # A dated claude-opus-5-5 snapshot must resolve to claude-opus-5-5, not claude-opus-5.
+    resolved = estimate_usd("claude-opus-5-5-20261101", 1000, 1000)
+    longer = estimate_usd("claude-opus-5-5", 1000, 1000)
+    shorter = estimate_usd("claude-opus-5", 1000, 1000)
 
-    assert resolved == mini
-    assert resolved != base
+    assert resolved == longer
+    assert resolved != shorter
 
 
 @pytest.mark.parametrize("model", list(MODEL_PRICING.keys()))
@@ -602,7 +601,7 @@ def test_case_usage_is_none_and_zero_calls_before_any_call() -> None:
 
 def test_local_tracker_case_usage_is_free() -> None:
     response = _FakeResponse(usage=_FakeChatUsage(prompt_tokens=10, completion_tokens=5))
-    generator = _FakeLocalGenerator(model="gpt-5.5", response=response)
+    generator = _FakeLocalGenerator(model="gpt-6.2-sol", response=response)
     tracker = LocalCostTracker()
     tracker.wrap(generator)
     generator.call_create()
@@ -616,3 +615,41 @@ def test_local_tracker_case_usage_is_free() -> None:
 def test_claude_5_5_models_are_priced() -> None:
     assert estimate_usd("claude-haiku-5-5", 1_000_000, 1_000_000) == pytest.approx(0.60)
     assert estimate_usd("claude-sonnet-5-5", 1_000_000, 1_000_000) == pytest.approx(12.0)
+
+
+def test_gpt_6_models_are_priced_at_the_standard_tier() -> None:
+    # Standard tier, $ per 1M tokens (input / output).
+    assert estimate_usd("gpt-6.2-astra", 1_000_000, 1_000_000) == pytest.approx(48.0)
+    assert estimate_usd("gpt-6.2-sol", 1_000_000, 1_000_000) == pytest.approx(12.0)
+    assert estimate_usd("gpt-6-astra", 1_000_000, 1_000_000) == pytest.approx(60.0)
+    assert estimate_usd("gpt-6.1-sol", 1_000_000, 1_000_000) == pytest.approx(12.0)
+    # Suffixed configurations share the base model's price.
+    assert estimate_usd("gpt-6.2-astra-healthcare", 1000, 1000) == estimate_usd("gpt-6.2-astra", 1000, 1000)
+
+
+@pytest.mark.parametrize(
+    ("model", "cached_per_1m"),
+    [("gpt-6.2-astra", 0.40), ("gpt-6.2-sol", 0.10), ("gpt-6-astra", 1.00), ("gpt-6.1-sol", 0.10)],
+)
+def test_openai_cache_reads_bill_at_the_quoted_cached_input_price(model: str, cached_per_1m: float) -> None:
+    assert estimate_usd(model, 1_000_000, 0, cache_read=1_000_000) == pytest.approx(cached_per_1m)
+
+
+@pytest.mark.parametrize(("model", "write_per_1m"), [("gpt-6.2-astra", 10.0), ("gpt-6-astra", 12.50)])
+def test_openai_cache_writes_bill_at_the_30_minute_write_price(model: str, write_per_1m: float) -> None:
+    assert estimate_usd(model, 1_000_000, 0, cache_write=1_000_000) == pytest.approx(write_per_1m)
+
+
+def test_openai_tracker_reads_cache_write_tokens() -> None:
+    usage = _FakeUsage(input_tokens=3000, output_tokens=10)
+    usage.input_tokens_details = type("D", (), {"cached_tokens": 1024, "cache_write_tokens": 1976})()
+    generator = _FakeOpenAIGenerator(model="gpt-6.2-sol", response=_FakeResponse(usage=usage))
+    tracker = OpenAICostTracker()
+    tracker.wrap(generator)
+    generator.call_create()
+
+    seen = tracker.case_usage()
+
+    assert seen is not None
+    assert (seen.cache_read_tokens, seen.cache_write_tokens) == (1024, 1976)
+    assert seen.estimated_usd == estimate_usd("gpt-6.2-sol", 3000, 10, cache_read=1024, cache_write=1976)

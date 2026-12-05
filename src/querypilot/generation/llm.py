@@ -32,7 +32,7 @@ class OpenAISQLGenerator:
     def __init__(
         self,
         client: Any | None = None,
-        model: str = "gpt-5.1",
+        model: str = "gpt-6.2-sol",
         max_output_tokens: int = 800,
     ) -> None:
         self.client = client or _default_openai_client()

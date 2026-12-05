@@ -13,21 +13,21 @@ from pydantic import BaseModel
 # kept on stale figures.
 #   OpenAI:    https://developers.openai.com/api/docs/pricing
 #   Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
-# OpenAI as of 2026-07-11, Anthropic as of 2026-11-03. The official pages quote
-# USD per 1M tokens; the values below are per 1K (divide by 1000). Keys are model-id families; dated snapshots such
-# as "gpt-5.4-nano-2026-03-17" resolve to their family price via the
-# longest-prefix fallback in ``_resolve_pricing``. Models absent from the table
+# OpenAI as of 2026-12-04 (Standard tier), Anthropic as of 2026-11-03. The
+# official pages quote USD per 1M tokens; the values below are per 1K (divide by
+# 1000). Keys are model-id families; dated snapshots such as
+# "gpt-6.2-sol-2026-11-01" and suffixed configurations such as
+# "gpt-6.2-astra-healthcare" (same price as the base model) resolve to their
+# family price via the longest-prefix fallback in ``_resolve_pricing``. Models absent from the table
 # warn once and are costed at $0 (see ``estimate_usd``).
 MODEL_PRICING: dict[str, tuple[float, float]] = {
-    # OpenAI — https://developers.openai.com/api/docs/pricing
-    "gpt-5.6-sol": (0.005, 0.030),
-    "gpt-5.6-terra": (0.0025, 0.015),
-    "gpt-5.6-luna": (0.001, 0.006),
-    "gpt-5.5-pro": (0.030, 0.180),
-    "gpt-5.5": (0.005, 0.030),
-    "gpt-5.4": (0.0025, 0.015),
-    "gpt-5.4-mini": (0.00075, 0.0045),
-    "gpt-5.4-nano": (0.0002, 0.00125),
+    # OpenAI — https://developers.openai.com/api/docs/pricing (Standard tier).
+    # gpt-6.1-terra and gpt-6-luna are quoted under Flex only, so they are not
+    # priced here; Flex rates are half of Standard on the models that list both.
+    "gpt-6.2-astra": (0.008, 0.040),
+    "gpt-6.2-sol": (0.002, 0.010),
+    "gpt-6-astra": (0.010, 0.050),
+    "gpt-6.1-sol": (0.002, 0.010),
     # Anthropic — https://platform.claude.com/docs/en/about-claude/pricing
     "claude-opus-5-5": (0.004, 0.020),
     "claude-opus-5": (0.005, 0.025),
@@ -48,10 +48,21 @@ MODEL_PRICING: dict[str, tuple[float, float]] = {
 # Anthropic: reads 0.1x (0.05x on Opus 5.5 and Sonnet 5.5, 0.025x on Fable and
 # Mythos 5.1/5.2), 5-minute writes 1.25x —
 # https://platform.claude.com/docs/en/build-with-claude/prompt-caching (as of 2026-12-04).
-# Families are matched by longest prefix, like MODEL_PRICING. Models without an
-# entry (OpenAI included: the pricing page no longer lists the GPT-5.x models
-# priced above) bill cached tokens at the full input price, an overestimate.
+# OpenAI (GPT-5.6 and later): reads 0.1x (0.05x on GPT-6.2 Astra, GPT-6.2 Sol,
+# GPT-6.1 Sol and GPT-6.1 Terra), writes 1.25x for the default 30-minute
+# lifetime (2.5x for "12h", which QueryPilot does not request) —
+# https://developers.openai.com/api/docs/guides/prompt-caching and the pricing
+# page above (as of 2026-12-04). OpenAI reports both in
+# ``usage.input_tokens_details`` (``cached_tokens``, ``cache_write_tokens``).
+# Families are matched by longest prefix, like MODEL_PRICING; "gpt-6" covers the
+# "gpt-6-*" models only, not "gpt-6.1-*" or "gpt-6.2-*". Models without an entry
+# bill cached tokens at the full input price, an overestimate.
 CACHE_PRICING: dict[str, tuple[float, float]] = {
+    "gpt-6": (0.1, 1.25),
+    "gpt-6.2-astra": (0.05, 1.25),
+    "gpt-6.2-sol": (0.05, 1.25),
+    "gpt-6.1-sol": (0.05, 1.25),
+    "gpt-6.1-terra": (0.05, 1.25),
     "claude": (0.1, 1.25),
     "claude-opus-5-5": (0.05, 1.25),
     "claude-sonnet-5-5": (0.05, 1.25),
@@ -271,7 +282,10 @@ class _CapturingTracker:
     def _cache_tokens(self, usage: Any) -> tuple[int | None, int | None]:
         """Cached prompt tokens ``(read, write)``, already counted in the prompt tokens."""
         details = getattr(usage, self._details_attr, None) if self._details_attr else None
-        return _coerce_int(getattr(details, "cached_tokens", None)), None
+        return (
+            _coerce_int(getattr(details, "cached_tokens", None)),
+            _coerce_int(getattr(details, "cache_write_tokens", None)),
+        )
 
     _details_attr: str | None = None
 
@@ -420,9 +434,9 @@ def _resolve_pricing(model: str) -> tuple[float, float] | None:
 
     Exact table entries win. Otherwise fall back to the longest family key that
     ``model`` extends on a hyphen boundary, so dated snapshots like
-    ``gpt-5.4-nano-2026-03-17`` inherit their family price without a dedicated
-    entry. Matching on the boundary keeps ``gpt-5.4`` from swallowing a
-    hypothetical ``gpt-5.45``.
+    ``gpt-6.2-sol-2026-11-01`` inherit their family price without a dedicated
+    entry. Matching on the boundary keeps ``gpt-6.2-sol`` from swallowing a
+    hypothetical ``gpt-6.2-solar``.
     """
     exact = MODEL_PRICING.get(model)
     if exact is not None:

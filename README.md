@@ -362,7 +362,7 @@ from querypilot.generation import OpenAISQLGenerator
 
 qp = QueryPilot.connect(
     "sqlite:///demo.db",
-    generator=OpenAISQLGenerator(model="gpt-5.1"),
+    generator=OpenAISQLGenerator(model="gpt-6.2-sol"),
 )
 ```
 
