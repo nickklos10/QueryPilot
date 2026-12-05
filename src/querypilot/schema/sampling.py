@@ -192,9 +192,7 @@ def build_sample_query(table: TableSchema, column: ColumnSchema, dialect: str, l
     """
     sqlglot_dialect = _SQLGLOT_DIALECTS.get(dialect, dialect)
     table_expr = exp.to_table(
-        f"{_quoted(table.schema_name)}.{_quoted(table.name)}"
-        if table.schema_name
-        else _quoted(table.name)
+        ".".join(_quoted(part) for part in (table.catalog, table.schema_name, table.name) if part)
     )
 
     def column_expr() -> exp.Column:

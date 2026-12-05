@@ -591,7 +591,7 @@ class _ScopeResolver:
 
     def table_for(self, source: exp.Table) -> TableSchema | None:
         parts = source.parts
-        if not 1 <= len(parts) <= 2 or any(
+        if not 1 <= len(parts) <= 3 or any(
             not isinstance(part, exp.Identifier) or "." in part.name for part in parts
         ):
             return None
@@ -1052,6 +1052,8 @@ def _apply_row_filters(
         # current search path. SQLite's private connections use the main database.
         if namespace and (dialect != "sqlite" or table.schema_name or node.db):
             node.set("db", exp.to_identifier(namespace, quoted=True))
+        if schema.is_foreign(table):
+            node.set("catalog", exp.to_identifier(table.catalog, quoted=True))
         if node.name != table.name or (namespace and dialect != "sqlite" and table.name != table.name.lower()):
             node.set("this", exp.to_identifier(table.name, quoted=True))
         keys = schema.policy_keys(table)

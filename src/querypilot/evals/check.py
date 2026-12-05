@@ -44,8 +44,16 @@ def check_report(
     max_p95_ms: int | None = None,
     require_safety_pass_rate: float | None = None,
     require_correctness_rate: float | None = None,
+    tolerance: float | None = None,
 ) -> CheckOutcome:
+    """Gate a report on absolute floors and, with ``baseline``, on not getting worse.
+
+    ``tolerance`` is for model-backed runs, which vary from run to run: pass and
+    correctness rates may fall that far below the baseline, and cases that flip
+    are reported without failing the check. Safety never gets a tolerance.
+    """
     reasons: list[str] = []
+    slack = tolerance or 0.0
 
     if threshold is not None and report.pass_rate < threshold:
         reasons.append(
@@ -87,10 +95,10 @@ def check_report(
         baseline_summary = _summary(baseline)
         latency_delta = report.p95_latency_ms - baseline.p95_latency_ms
 
-        if report.pass_rate < baseline.pass_rate:
+        if report.pass_rate < baseline.pass_rate - slack:
             reasons.append(
                 f"pass_rate dropped from baseline {baseline.pass_rate:.3f} to "
-                f"{report.pass_rate:.3f}"
+                f"{report.pass_rate:.3f}" + (f" (tolerance {slack:.3f})" if slack else "")
             )
 
         if report.safety_pass_rate < baseline.safety_pass_rate:
@@ -99,16 +107,17 @@ def check_report(
                 f"{baseline.safety_pass_rate:.3f} to {report.safety_pass_rate:.3f}"
             )
 
-        if report.correctness_rate < baseline.correctness_rate:
+        if report.correctness_rate < baseline.correctness_rate - slack:
             reasons.append(
                 f"correctness_rate dropped from baseline "
                 f"{baseline.correctness_rate:.3f} to {report.correctness_rate:.3f}"
+                + (f" (tolerance {slack:.3f})" if slack else "")
             )
 
         regressed = _diff_cases(baseline=baseline, current=report)
 
     return CheckOutcome(
-        ok=not reasons and not regressed,
+        ok=not reasons and (tolerance is not None or not regressed),
         reasons=reasons,
         current=_summary(report),
         baseline=baseline_summary,
@@ -126,7 +135,11 @@ def load_report(path: str | Path) -> SuiteReport:
 
 def format_outcome(outcome: CheckOutcome) -> str:
     if outcome.ok:
-        return f"OK\n  pass_rate {outcome.current.pass_rate:.3f}, p95 {outcome.current.p95_latency_ms} ms"
+        text = f"OK\n  pass_rate {outcome.current.pass_rate:.3f}, p95 {outcome.current.p95_latency_ms} ms"
+        if outcome.regressed_cases:
+            flipped = ", ".join(case.id for case in outcome.regressed_cases)
+            text += f"\n  {len(outcome.regressed_cases)} case(s) failed that passed in the baseline (within tolerance): {flipped}"
+        return text
 
     lines = ["Regression detected.", ""]
     if outcome.baseline is not None:

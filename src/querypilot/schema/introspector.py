@@ -5,7 +5,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import inspect, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import URL, Engine
 from sqlalchemy.engine.reflection import Inspector, ObjectKind
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -31,8 +31,12 @@ def introspect_engine(
     """Introspect tables and views with their columns, keys and comments.
 
     With ``schemas`` given, each table records its ``schema_name``; otherwise the
-    connection's default schema is read. A table that fails to reflect is skipped.
+    connection's default schema is read. A schema written ``catalog.schema``
+    (a BigQuery ``project.dataset``, a Snowflake ``database.schema``, a
+    Databricks or Trino ``catalog.schema``) reads that catalog's tables, which
+    queries then name in full. A table that fails to reflect is skipped.
     """
+    default_catalog = connection_catalog(engine.url)
     if engine.dialect.name == "duckdb":
         tables, default_schema = _duckdb_tables(engine, schemas)
     else:
@@ -40,24 +44,64 @@ def introspect_engine(
         default_schema = inspector.default_schema_name
         tables = []
         for schema in schemas or [None]:
-            tables.extend(_inspector_tables(inspector, dialect, schema))
-    return DatabaseSchema(dialect=dialect, tables=tables, default_schema=default_schema)
+            tables.extend(_inspector_tables(inspector, dialect, schema, engine))
+    tables = [_split_qualified(table, dialect, default_catalog) for table in tables]
+    return DatabaseSchema(
+        dialect=dialect, tables=tables, default_schema=default_schema, default_catalog=default_catalog
+    )
 
 
-def _inspector_tables(inspector: Inspector, dialect: str, schema: str | None) -> list[TableSchema]:
+def connection_catalog(url: URL) -> str | None:
+    """The catalog a connection URL works in: BigQuery project, Snowflake database,
+    Databricks or Trino catalog. None where the URL names none."""
+    backend = url.get_backend_name()
+    if backend == "bigquery":
+        return url.host or None
+    if backend == "databricks":
+        catalog = url.query.get("catalog")
+        return catalog if isinstance(catalog, str) and catalog else None
+    if backend in {"snowflake", "trino"} and url.database:
+        return url.database.split("/", 1)[0] or None
+    return None
+
+
+def _split_qualified(table: TableSchema, dialect: str, default_catalog: str | None) -> TableSchema:
+    """Move a dotted name into its parts: BigQuery lists ``dataset.table`` when the URL
+    names no dataset, and ``catalog.schema`` schemas carry their catalog."""
+    if dialect == "bigquery" and "." in table.name:
+        dataset, _, name = table.name.rpartition(".")
+        table = table.model_copy(update={"name": name, "schema_name": table.schema_name or dataset})
+    if table.schema_name and "." in table.schema_name:
+        catalog, _, schema = table.schema_name.rpartition(".")
+        same = default_catalog is not None and catalog.lower() == default_catalog.lower()
+        table = table.model_copy(update={"schema_name": schema, "catalog": None if same else catalog})
+    return table
+
+
+def _inspector_tables(
+    inspector: Inspector, dialect: str, schema: str | None, engine: Engine | None = None
+) -> list[TableSchema]:
     prefixes = _INTERNAL_PREFIXES.get(dialect, ())
-    table_names = [
-        name for name in _list_names(inspector.get_table_names, schema) if not name.startswith(prefixes)
-    ]
-    view_names = [
-        name for name in _list_names(inspector.get_view_names, schema) if not name.startswith(prefixes)
-    ]
+    bulk = True
+    if dialect == "bigquery" and schema and "." in schema and engine is not None:
+        # sqlalchemy-bigquery lists only the connection's own project, and its bulk
+        # reflection filters by that list (returning nothing for another project's
+        # dataset), so this dataset is listed and reflected table by table.
+        table_names, view_names = _bigquery_dataset_names(engine, schema)
+        bulk = False
+    else:
+        table_names = [
+            name for name in _list_names(inspector.get_table_names, schema) if not name.startswith(prefixes)
+        ]
+        view_names = [
+            name for name in _list_names(inspector.get_view_names, schema) if not name.startswith(prefixes)
+        ]
     names = table_names + view_names
 
-    columns = _reflect(inspector, "columns", schema, names)
-    primary_keys = _reflect(inspector, "pk_constraint", schema, table_names)
-    foreign_keys = _reflect(inspector, "foreign_keys", schema, table_names)
-    comments = _reflect(inspector, "table_comment", schema, names)
+    columns = _reflect(inspector, "columns", schema, names, bulk=bulk)
+    primary_keys = _reflect(inspector, "pk_constraint", schema, table_names, bulk=bulk)
+    foreign_keys = _reflect(inspector, "foreign_keys", schema, table_names, bulk=bulk)
+    comments = _reflect(inspector, "table_comment", schema, names, bulk=bulk)
 
     tables: list[TableSchema] = []
     for name in names:
@@ -80,6 +124,17 @@ def _inspector_tables(inspector: Inspector, dialect: str, schema: str | None) ->
     return tables
 
 
+def _bigquery_dataset_names(engine: Engine, dataset: str) -> tuple[list[str], list[str]]:
+    """Tables and views of ``project.dataset``, from the BigQuery client itself."""
+    tables: list[str] = []
+    views: list[str] = []
+    with engine.connect() as conn:
+        client = conn.connection.dbapi_connection._client
+        for item in client.list_tables(dataset):
+            (views if item.table_type in {"VIEW", "MATERIALIZED_VIEW"} else tables).append(item.table_id)
+    return tables, views
+
+
 def _list_names(method, schema: str | None) -> list[str]:
     try:
         return list(method(schema=schema))
@@ -87,17 +142,20 @@ def _list_names(method, schema: str | None) -> list[str]:
         return []
 
 
-def _reflect(inspector: Inspector, what: str, schema: str | None, names: list[str]) -> dict[str, Any]:
+def _reflect(
+    inspector: Inspector, what: str, schema: str | None, names: list[str], *, bulk: bool = True
+) -> dict[str, Any]:
     """Reflect ``what`` for many tables at once, falling back to one table at a time."""
     if not names:
         return {}
-    try:
-        multi = getattr(inspector, f"get_multi_{what}")(
-            schema=schema, filter_names=names, kind=ObjectKind.ANY
-        )
-        return {key[1]: value for key, value in multi.items()}
-    except Exception:
-        logger.debug("Bulk %s reflection failed; reflecting tables one by one", what, exc_info=True)
+    if bulk:
+        try:
+            multi = getattr(inspector, f"get_multi_{what}")(
+                schema=schema, filter_names=names, kind=ObjectKind.ANY
+            )
+            return {key[1]: value for key, value in multi.items()}
+        except Exception:
+            logger.debug("Bulk %s reflection failed; reflecting tables one by one", what, exc_info=True)
 
     single = getattr(inspector, f"get_{what}")
     reflected: dict[str, Any] = {}

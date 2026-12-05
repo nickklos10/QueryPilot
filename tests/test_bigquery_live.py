@@ -45,3 +45,12 @@ def test_query_under_the_cap_runs_with_the_cap_on_the_job(connector: SQLAlchemyC
     assert rows == [{"one": 1}] and count == 1
     processed, _billed = connector.scanned_bytes()
     assert processed == 0
+
+
+def test_three_part_name_is_validated_and_guarded_end_to_end() -> None:
+    from querypilot import QueryPilot
+
+    qp = QueryPilot.connect(URL, schemas=["bigquery-public-data.samples"], cost_guard={"max_bytes_scanned": "1 GB"})
+    assert qp.validate_sql(f"SELECT title FROM {PUBLIC_TABLE}").valid
+    with pytest.raises(CostLimitError, match="the cap is 1.0 GB"):
+        qp.execute_sql(f"SELECT * FROM {PUBLIC_TABLE}")

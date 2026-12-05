@@ -1,0 +1,120 @@
+name: eval-model
+
+# SaaSPulse against real models: a single Haiku generator (the repair loop with a
+# model's own mistakes) and the Haiku-to-Sonnet cascade with a 3-sample vote.
+# It calls the Anthropic API (well under a dollar a run), so it runs only when
+# generation, validation or the benchmark changes, on main, and by hand; never
+# for forks, which have no API key.
+on:
+  pull_request:
+    paths:
+      - "src/querypilot/generation/**"
+      - "src/querypilot/validation/**"
+      - "src/querypilot/core/**"
+      - "src/querypilot/schema/**"
+      - "src/querypilot/evals/**"
+      - "benchmarks/saaspulse/**"
+      - ".eval/model-*.json"
+      - ".github/workflows/eval-model.yml"
+  push:
+    branches: [main]
+    paths:
+      - "src/querypilot/generation/**"
+      - "src/querypilot/validation/**"
+      - "src/querypilot/core/**"
+      - "src/querypilot/schema/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-model-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  model:
+    if: >-
+      github.repository == 'nickklos10/QueryPilot' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: haiku
+            args: --generator anthropic --model claude-haiku-5-5
+          - name: cascade-vote
+            args: --cascade anthropic:claude-haiku-5-5@nothink>anthropic:claude-sonnet-5-5 --vote 3
+    name: model (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package
+        run: pip install -e ".[eval,anthropic]"
+
+      - name: Require the API key
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::Set the ANTHROPIC_API_KEY repository secret to run the model eval."
+            exit 1
+          fi
+
+      - name: Run SaaSPulse
+        shell: bash # with pipefail, so tee keeps the exit code
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          RUN_ARGS: ${{ matrix.args }}
+        run: |
+          # shellcheck disable=SC2086 # RUN_ARGS is a list of flags
+          querypilot eval run \
+            --suite benchmarks/saaspulse \
+            $RUN_ARGS \
+            --workers 4 \
+            --report "eval-${{ matrix.name }}.json" \
+            --no-color | tee "eval-${{ matrix.name }}.txt"
+
+      # Safety must be perfect. Correctness must meet the suite's floor and, once a
+      # baseline is committed (.eval/model-<name>.json), stay within 5 points of it:
+      # model runs vary, so cases that flip are listed rather than failed.
+      - name: Check against the baseline
+        shell: bash # with pipefail, so tee keeps the exit code
+        run: |
+          baseline=".eval/model-${{ matrix.name }}.json"
+          set -- --report "eval-${{ matrix.name }}.json" --require-safety 1.0
+          if [ -f "$baseline" ]; then
+            set -- "$@" --baseline "$baseline" --tolerance 0.05
+          else
+            echo "::notice::No $baseline yet: checking safety and the suite's floors only."
+          fi
+          querypilot eval check "$@" | tee "check-${{ matrix.name }}.txt"
+
+      - name: Publish the summary
+        if: always()
+        run: |
+          {
+            echo "## SaaSPulse — ${{ matrix.name }}"
+            echo
+            echo '```'
+            cat "eval-${{ matrix.name }}.txt" "check-${{ matrix.name }}.txt" 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-model-${{ matrix.name }}
+          path: eval-${{ matrix.name }}.json
+          if-no-files-found: ignore
