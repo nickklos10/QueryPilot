@@ -225,6 +225,29 @@ querypilot eval run --suite suites/replay.yaml --generator demo --report replay-
 
 Conservative defaults: only successful `ask` records, non-empty results, no active access policy. `--include-failures`, `--include-masked`, `--include-empty` relax each filter.
 
+## Compare models: cost per correct answer
+
+Pick a model on a suite where models actually differ, and on what a right answer costs, not what a request costs. `querypilot eval matrix` runs several generators on one suite and ranks them on one leaderboard:
+
+```bash
+querypilot eval matrix \
+    --suite suites/bird_hard \
+    --generators anthropic:claude-haiku-5-5,anthropic:claude-sonnet-5-5,openai-compatible:llama3.1 \
+    --min-correctness 0.55 \
+    --output-dir benchmarks/results/bird-hard
+```
+
+Every `SuiteReport` now carries `cost_per_correct_usd` (the run's total cost, failures included, divided by the answers that matched gold) and `correct_per_dollar`. A case's cost sums every model call it made, repairs included. When any case's usage or model price is unknown, both fields are `null` rather than a partial number. The leaderboard ranks entries that reach the correctness bar with 100% safety by cost per correct answer; the rest follow by correctness and are marked `*`. The bar is `--min-correctness`, else the suite's `thresholds.correctness_rate`; with neither, it ranks by pass rate as before. `--output-dir` writes one report JSON per generator plus `leaderboard.md` and `leaderboard.json`. Generators are written `provider[:model]`; all of them are built before any case runs, so a missing key fails fast.
+
+A suite directory may mix databases, as `querypilot eval import` writes them, and is scored as one suite. To build the hard BIRD sample (100 simple, 80 moderate, 40 challenging) the same way every time:
+
+```bash
+querypilot eval import --format bird --dataset ~/data/bird/dev \
+    --output suites/bird_hard --sample simple=100,moderate=80,challenging=40 --seed 20261021
+```
+
+Imported cases are tagged with their difficulty, so the report's tag rollups show each bucket. `.github/workflows/bird-weekly.yml` runs this sample through Haiku 5.5 and Sonnet 5.5 every Monday and posts the leaderboard to the run summary; it needs an `ANTHROPIC_API_KEY` repository secret.
+
 ## CI Gate
 
 `querypilot eval check` compares a `SuiteReport` JSON against thresholds and a committed baseline, exiting non-zero on regression. A sample GitHub Actions workflow ships at `.github/workflows/eval.yml`:

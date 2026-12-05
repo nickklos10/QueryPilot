@@ -183,7 +183,16 @@ def _latency_cost_lines(report: SuiteReport) -> list[str]:
             f"completion={report.total_completion_tokens}"
         ),
         f"  estimated cost        ${report.estimated_cost_usd:.4f}",
+        f"  cost per correct      {_cost_per_correct_text(report)}",
     ]
+
+
+def _cost_per_correct_text(report: SuiteReport) -> str:
+    if report.cost_unknown_cases:
+        return f"unknown ({report.cost_unknown_cases} cases without usage or price)"
+    if report.cost_per_correct_usd is None:
+        return "n/a (no correct answers)"
+    return f"${report.cost_per_correct_usd:.6f} over {report.correct_answers} correct"
 
 
 def _violations_footer(report: SuiteReport, *, use_color: bool) -> list[str]:

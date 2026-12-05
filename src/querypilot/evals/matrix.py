@@ -1,0 +1,137 @@
+"""Run several generators against one suite and rank them on one leaderboard."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from querypilot.evals.factory import (
+    GENERATOR_NAMES,
+    build_cost_tracker_factory,
+    build_generator,
+    build_qp_factory,
+)
+from querypilot.evals.leaderboard import Leaderboard, build_leaderboard
+from querypilot.evals.suite import BenchmarkSuite
+from querypilot.evals.suite_runner import SuiteReport, run_suite
+
+
+class MatrixError(ValueError):
+    """Raised for an unusable --generators value."""
+
+
+@dataclass(frozen=True)
+class GeneratorSpec:
+    provider: str
+    model: str | None = None
+
+    @property
+    def label(self) -> str:
+        return f"{self.provider}:{self.model}" if self.model else self.provider
+
+    @property
+    def slug(self) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", self.label.replace(":", "__"))
+
+
+@dataclass
+class MatrixResult:
+    reports: list[SuiteReport]
+    leaderboard: Leaderboard
+
+
+def parse_generator_specs(value: str) -> list[GeneratorSpec]:
+    """Parse ``provider[:model],...``.
+
+    Only the first colon splits, so local model tags such as
+    ``openai-compatible:llama3.1:8b`` keep their own colon.
+    """
+    specs: list[GeneratorSpec] = []
+    for raw in value.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        provider, _, model = item.partition(":")
+        provider = provider.strip().lower()
+        if provider not in GENERATOR_NAMES:
+            raise MatrixError(
+                f"Unknown generator {provider!r} in {item!r}. "
+                f"Supported: {', '.join(GENERATOR_NAMES)}."
+            )
+        specs.append(GeneratorSpec(provider=provider, model=model.strip() or None))
+    if not specs:
+        raise MatrixError("--generators needs at least one provider[:model].")
+    labels = [spec.label for spec in specs]
+    duplicates = sorted({label for label in labels if labels.count(label) > 1})
+    if duplicates:
+        raise MatrixError(f"Duplicate generators: {', '.join(duplicates)}.")
+    return specs
+
+
+def run_matrix(
+    suite: BenchmarkSuite,
+    specs: list[GeneratorSpec],
+    *,
+    database_url: str,
+    dialect: str = "sqlite",
+    base_url: str | None = None,
+    max_workers: int = 1,
+    max_rows: int = 100,
+    timeout_seconds: int = 10,
+    min_correctness: float | None = None,
+    on_report: Callable[[GeneratorSpec, SuiteReport], None] | None = None,
+) -> MatrixResult:
+    """Run every generator in ``specs`` over ``suite``, one after another.
+
+    All generators are built before any case runs, so a missing API key or SDK
+    fails the whole matrix up front instead of after earlier generators have
+    spent money.
+    """
+    generators = [
+        build_generator(spec.provider, model=spec.model, base_url=base_url) for spec in specs
+    ]
+
+    reports: list[SuiteReport] = []
+    for spec, generator in zip(specs, generators):
+        report = run_suite(
+            suite,
+            qp_factory=build_qp_factory(
+                database_url=database_url,
+                dialect=dialect,
+                generator=generator,
+                max_rows=max_rows,
+                timeout_seconds=timeout_seconds,
+            ),
+            cost_tracker_factory=build_cost_tracker_factory(spec.provider),
+            max_workers=max_workers,
+            generator_name=spec.provider,
+            model_name=getattr(generator, "model", None) or spec.model,
+            database_url=database_url or None,
+        )
+        reports.append(report)
+        if on_report is not None:
+            on_report(spec, report)
+
+    board = build_leaderboard(
+        reports,
+        labels=[spec.label for spec in specs],
+        min_correctness=min_correctness,
+    )
+    return MatrixResult(reports=reports, leaderboard=board)
+
+
+def write_matrix(result: MatrixResult, specs: list[GeneratorSpec], output_dir: str | Path) -> Path:
+    """Write one SuiteReport JSON per generator plus ``leaderboard.{md,json}``."""
+    from querypilot.evals.leaderboard import write_json as write_board_json
+    from querypilot.evals.leaderboard import write_markdown
+    from querypilot.evals.report import write_json as write_report_json
+
+    target = Path(output_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    for spec, report in zip(specs, result.reports):
+        write_report_json(report, target / f"{spec.slug}.json")
+    write_markdown(result.leaderboard, target / "leaderboard.md")
+    write_board_json(result.leaderboard, target / "leaderboard.json")
+    return target

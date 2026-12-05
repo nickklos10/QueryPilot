@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -129,6 +130,8 @@ def import_dataset(
     strict: bool = False,
     name_prefix: str | None = None,
     ignore_column_names: bool = True,
+    sample: dict[str, int] | None = None,
+    seed: int = 0,
 ) -> ImportResult:
     """Import a Spider/BIRD dev set into one ``BenchmarkSuite`` YAML per db_id.
 
@@ -159,6 +162,15 @@ def import_dataset(
         model happened to choose — so this matches how those benchmarks are
         graded. Set ``False`` to write name-aware suites (compare columns by
         name, QueryPilot's default everywhere else).
+    sample:
+        Import a seeded random sample with this many cases per difficulty
+        (BIRD's ``difficulty`` field, e.g. ``{"simple": 100, "moderate": 80,
+        "challenging": 40}``). Records of other difficulties are left out.
+        Candidates are tried in a ``seed``-shuffled order and ones that fail
+        to import are replaced by the next, so each quota is met when the
+        dataset allows. The same ``dev.json`` and seed give the same sample.
+    seed:
+        Seed for ``sample``.
     """
     root = Path(dataset_dir)
     if not root.is_dir():
@@ -184,10 +196,17 @@ def import_dataset(
     fixture_by_db: dict[str, str] = {}
     engine_cache: dict[str, tuple[str, Engine] | None] = {}
 
+    order = _sample_order(records, sample, seed) if sample else range(len(records))
+    taken: dict[str, int] = {}
+
     try:
-        for index, record in enumerate(records):
+        for index in order:
+            record = records[index]
             if limit is not None and result.imported_cases >= limit:
                 break
+            difficulty = _difficulty(record)
+            if sample and taken.get(difficulty, 0) >= sample.get(difficulty, 0):
+                continue
             if not isinstance(record, dict):
                 _skip(result, "skipped_malformed", f"record {index}: not an object", strict)
                 continue
@@ -227,10 +246,20 @@ def import_dataset(
             cases_by_db.setdefault(db_id, []).append(case)
             fixture_by_db[db_id] = url
             result.imported_cases += 1
+            taken[difficulty] = taken.get(difficulty, 0) + 1
     finally:
         for cached in engine_cache.values():
             if cached is not None:
                 cached[1].dispose()
+
+    if sample:
+        for cases in cases_by_db.values():
+            cases.sort(key=lambda case: case.id)
+        for name, wanted in sample.items():
+            if taken.get(name, 0) < wanted:
+                result.warnings.append(
+                    f"sample: imported {taken.get(name, 0)} of {wanted} {name!r} cases."
+                )
 
     result.written_suites = _write_suites(
         cases_by_db, fixture_by_db, prefix, Path(output_dir), ignore_column_names
@@ -306,6 +335,22 @@ def _gold_executes(engine: Engine, sql: str) -> tuple[bool, str | None]:
         return False, f"{type(exc).__name__}: {exc}"
 
 
+def _difficulty(record: Any) -> str:
+    value = record.get("difficulty") if isinstance(record, dict) else None
+    return str(value).strip().lower() if value else ""
+
+
+def _sample_order(records: list[Any], sample: dict[str, int], seed: int) -> list[int]:
+    """Indices of records in the sampled difficulties, each group seed-shuffled."""
+    rng = random.Random(seed)
+    order: list[int] = []
+    for name in sample:
+        group = [i for i, record in enumerate(records) if _difficulty(record) == name]
+        rng.shuffle(group)
+        order.extend(group)
+    return order
+
+
 def _build_case(
     spec: _FormatSpec,
     prefix: str,
@@ -331,7 +376,7 @@ def _build_case(
         id=f"{prefix}_{index:04d}",
         question=final_question,
         gold_sql=gold_sql.strip(),
-        tags=[spec.name, db_id],
+        tags=[spec.name, db_id, *([difficulty] if (difficulty := _difficulty(record)) else [])],
         notes=notes,
     )
 

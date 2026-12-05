@@ -46,6 +46,7 @@ from querypilot.evals.loader import (
     SuiteLoadError,
     load_suite,
     load_suite_dir,
+    load_suite_tree,
     write_suite,
 )
 from querypilot.evals.pipeline import (
@@ -108,6 +109,7 @@ __all__ = [
     "load_suite",
     "load_suite_dir",
     "load_suite_or_dir",
+    "load_suite_tree",
     "render_terminal",
     "replay_from_jsonl",
     "replay_from_sink",
