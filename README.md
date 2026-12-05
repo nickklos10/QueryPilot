@@ -144,10 +144,11 @@ Some query tools can't sit behind QueryPilot, for example Palantir Foundry's MCP
 ```bash
 querypilot trace doctor                        # reads ~/.claude/projects
 querypilot trace doctor --output report.md     # redacted, shareable
+querypilot trace doctor --since 7d             # weekly health report
 querypilot hooks install --guard --max-rows 200
 ```
 
-With `--guard`, a PreToolUse hook validates each query against schemas cached from the agent's own schema calls. It denies unknown columns with a "did you mean" reply before the query reaches the warehouse, blocks date arithmetic on DATE columns stored as epoch milliseconds, enforces a row cap, and asks for named columns instead of `SELECT *` on wide datasets. Foundry's tool is mapped by default; map any other with `--tool NAME=SQL_FIELD[:DIALECT]`. Recovered retry chains export to `eval replay` as a regression suite. See [docs/trace.md](docs/trace.md) and the [first Foundry report](docs/trace-doctor-foundry-2026-10-21.md).
+With `--guard`, a PreToolUse hook validates each query against schemas cached from the agent's own schema calls. It denies unknown columns with a "did you mean" reply before the query reaches the warehouse, blocks date arithmetic on DATE columns stored as epoch milliseconds, enforces a row cap, and asks for named columns instead of `SELECT *` on wide datasets. With `FOUNDRY_HOST` and `FOUNDRY_TOKEN` set, it fetches a dataset's schema from Foundry's API before the first query on it, and refetches a cached schema before blocking on it, so a rebuilt dataset never blocks a valid query. Ontology SQL (`query_ontology_using_sql`, the Ontology MCP's `ontology-sql`) and `query_ontology_objects` are checked too, against `view_foundry_object_type` schemas, and the `foundry` dialect sends back functions Ontology SQL rejects, with `IF()` rewritten as `CASE WHEN`. Foundry's tools are mapped by default; map any other with `--tool NAME=SQL_FIELD[:DIALECT]`. Recovered retry chains export to `eval replay` as a regression suite. See [docs/trace.md](docs/trace.md) and the [first Foundry report](docs/trace-doctor-foundry-2026-10-21.md).
 
 ## Better SQL from the model
 

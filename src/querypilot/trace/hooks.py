@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from querypilot.audit.sinks import JSONLAuditSink
-from querypilot.trace.classify import BLOCKED, OK, markdown_header
+from querypilot.trace.classify import BLOCKED, OK, result_header
 from querypilot.trace.schema_cache import SchemaCache, querypilot_home
 from querypilot.trace.tools import ToolRegistry, parse_tool_spec
 from querypilot.trace.transcript import (
@@ -73,6 +73,8 @@ class HookOptions:
     # With guard: deny SELECT * on cached datasets wider than this; 0 turns it off.
     max_star_columns: int = DEFAULT_MAX_STAR_COLUMNS
     tools: list[str] = field(default_factory=list)
+    # With guard and FOUNDRY_HOST/FOUNDRY_TOKEN set: fetch schemas from Foundry's API.
+    fetch_schemas: bool = True
 
     @property
     def registry(self) -> ToolRegistry:
@@ -92,6 +94,8 @@ class HookOptions:
             args += ["--max-star-columns", str(self.max_star_columns)]
         for tool in self.tools:
             args += ["--tool", tool]
+        if not self.fetch_schemas:
+            args.append("--no-fetch-schemas")
         return args
 
     @property
@@ -209,10 +213,10 @@ def run_hook(event: str, payload: dict, options: HookOptions) -> dict | None:
         kind=QUERY if spec else SCHEMA,
         session_id=payload.get("session_id"),
         thread=_thread(payload),
-        sql=tool_input.get(spec.sql_field) if spec and isinstance(tool_input.get(spec.sql_field), str) else None,
+        sql=spec.query_sql(tool_input) if spec else None,
         dialect=spec.dialect if spec else "spark",
         params={
-            k: v for k, v in tool_input.items() if (spec is None or k != spec.sql_field) and small_value(v)
+            k: v for k, v in tool_input.items() if (spec is None or k not in spec.input_fields) and small_value(v)
         },
     )
     now = datetime.now(UTC)
@@ -245,20 +249,30 @@ def run_hook(event: str, payload: dict, options: HookOptions) -> dict | None:
 def _pre(payload: dict, tool_input: dict, spec, options: HookOptions, state: _State) -> dict | None:
     from querypilot.trace.guard import guard_sql
 
-    sql = tool_input.get(spec.sql_field)
-    if not isinstance(sql, str) or not sql.strip():
+    sql = spec.query_sql(tool_input)
+    if sql is None:
         return None
+    from querypilot.trace.foundry_api import HOOK_BUDGET_SECONDS, FoundrySchemaFetcher
+    from querypilot.trace.tools import OBJECTS_INPUT
+
     row_limit = tool_input.get(spec.row_limit_field) if spec.row_limit_field else None
+    # query_ontology_objects pages its results and names properties in its input:
+    # only the property names are checked.
+    objects = spec.input_kind == OBJECTS_INPUT
+    cache = SchemaCache.load(options.cache_path)
     decision = guard_sql(
         sql,
-        SchemaCache.load(options.cache_path),
+        cache,
         dialect=spec.dialect,
-        max_rows=options.max_rows,
+        max_rows=None if objects else options.max_rows,
         tool_row_limit=int(row_limit) if isinstance(row_limit, int | float | str) and str(row_limit).isdigit() else None,
         require_schema=options.require_schema,
-        max_star_columns=options.max_star_columns or None,
+        max_star_columns=None if objects else options.max_star_columns or None,
         schema_tool_hint="the dataset schema tool",
+        fetcher=FoundrySchemaFetcher.from_env(budget=HOOK_BUDGET_SECONDS) if options.fetch_schemas else None,
     )
+    if decision.cache_changed:
+        cache.save(options.cache_path)
     if not decision.denied:
         return None
     session = str(payload.get("session_id") or "")
@@ -309,7 +323,7 @@ def _learn(call: ToolCall, tool_input: dict, text: str, options: HookOptions) ->
         decision = guard_sql(call.sql, cache, dialect=call.dialect)
         if decision.denied and decision.rule == "schema":
             changed = bool(cache.evict(decision.tables))
-        header = markdown_header(text[:20000])
+        header = result_header(text[:20000])
         if header and cache.learn_from_select_star(call.sql, header, call.dialect):
             changed = True
     if changed:
@@ -423,4 +437,5 @@ def options_from_args(args) -> HookOptions:
         require_schema=bool(getattr(args, "require_schema", False)),
         max_star_columns=getattr(args, "max_star_columns", DEFAULT_MAX_STAR_COLUMNS),
         tools=list(args.tool or []),
+        fetch_schemas=not getattr(args, "no_fetch_schemas", False),
     )

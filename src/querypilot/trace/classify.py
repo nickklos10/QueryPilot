@@ -69,7 +69,9 @@ _RULES: list[tuple[str, re.Pattern[str]]] = [
         UNRESOLVED_COLUMN,
         re.compile(
             r"UNRESOLVED_COLUMN|CANNOT_RESOLVE_STAR_EXPAND|UNRESOLVED_FIELD|AMBIGUOUS_REFERENCE|"
-            r"no such column|column \"?[\w.]+\"? does not exist|unknown column|invalid identifier",
+            r"no such column|column \"?[\w.]+\"? does not exist|unknown column|invalid identifier|"
+            # Ontology SQL
+            r"Column '[^']+' not found in (?:any )?table",
             re.IGNORECASE,
         ),
     ),
@@ -78,7 +80,9 @@ _RULES: list[tuple[str, re.Pattern[str]]] = [
         re.compile(
             r"TABLE_OR_VIEW_NOT_FOUND|DatasetNotFound|referenced dataset, schema, or table could not be found|"
             r"dataset RID is incorrect|ReadQueryInputsPermissionDenied|no such table|"
-            r"relation \"?[\w.]+\"? does not exist|table '[^']+' doesn't exist",
+            r"relation \"?[\w.]+\"? does not exist|table '[^']+' doesn't exist|"
+            # Ontology SQL and query_ontology_objects
+            r"OntologyObjectTypeNotFound|Could not find object type with id",
             re.IGNORECASE,
         ),
     ),
@@ -90,6 +94,8 @@ _RULES: list[tuple[str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    # Ontology SQL reports functions it lacks inside a QueryParseError.
+    (SQL_ANALYSIS, re.compile(r"Unsupported function", re.IGNORECASE)),
     (SYNTAX, re.compile(r"QueryParseError|PARSE_SYNTAX_ERROR|mismatched input|syntax error|cannot be parsed", re.IGNORECASE)),
     (
         TIMEOUT,
@@ -107,7 +113,8 @@ _RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         SQL_ANALYSIS,
         re.compile(
-            r"\[[A-Z][A-Z_]+(?:\.[A-Z_]+)?\]|failed analysis|SqlAnalyzerException|Failed to fetch 4\d\d", re.IGNORECASE
+            r"\[[A-Z][A-Z_]+(?:\.[A-Z_]+)?\]|failed analysis|SqlAnalyzerException|Failed to fetch 4\d\d",
+            re.IGNORECASE,
         ),
     ),
 ]
@@ -135,7 +142,7 @@ def classify_output(text: str, *, is_error: bool = False) -> Outcome:
     if _TOO_LARGE.search(head[:400]):
         return Outcome(ERROR, RESULT_TOO_LARGE)
     if not is_error and not _FAILED_SQL.search(head[:300]):
-        return Outcome(OK, row_count=markdown_row_count(text), spilled=bool(_SPILLED.search(head[:200])))
+        return Outcome(OK, row_count=result_row_count(text), spilled=bool(_SPILLED.search(head[:200])))
     return Outcome(ERROR, error_class(head))
 
 
@@ -156,6 +163,59 @@ def error_class(text: str) -> str:
         if pattern.search(text):
             return name
     return OTHER
+
+
+_ROWS_RETURNED = re.compile(r"^\s*Query returned (\d+) row\(s\):", re.IGNORECASE)
+
+
+def result_header(text: str) -> list[str] | None:
+    """Column names of a result: a markdown table, Ontology SQL's ``{"columns": [...]}``
+    (Palantir MCP) or ``Query returned N row(s): [{...}]`` (Ontology MCP)."""
+    header = markdown_header(text)
+    if header is not None:
+        return header
+    payload = _json_result(text)
+    if isinstance(payload, dict) and isinstance(payload.get("columns"), list):
+        return [str(name) for name in payload["columns"]]
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        return [str(name) for name in payload[0]]
+    return None
+
+
+def result_row_count(text: str) -> int | None:
+    count = markdown_row_count(text)
+    if count is not None:
+        return count
+    match = _ROWS_RETURNED.match(text)
+    if match:
+        return int(match.group(1))
+    payload = _json_result(text)
+    if isinstance(payload, dict) and isinstance(payload.get("rowCount"), int):
+        return payload["rowCount"]
+    return None
+
+
+def _json_result(text: str):
+    import json
+
+    head = text.lstrip()
+    match = _ROWS_RETURNED.match(head)
+    if match:
+        head = head[match.end():].lstrip()
+    if not head.startswith(("{", "[")):
+        return None
+    try:
+        return json.loads(head)
+    except ValueError:
+        # A large result may be cut off; the header is in the first object.
+        if head.startswith("{"):
+            columns = re.match(r'\{\s*"columns"\s*:\s*(\[[^\]]*\])', head)
+            if columns:
+                try:
+                    return {"columns": json.loads(columns.group(1))}
+                except ValueError:
+                    return None
+        return None
 
 
 def markdown_row_count(text: str) -> int | None:

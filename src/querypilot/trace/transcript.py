@@ -22,9 +22,9 @@ from querypilot.trace.classify import (
     NO_RESULT,
     OK,
     classify_output,
-    markdown_header,
+    result_header,
 )
-from querypilot.trace.schema_cache import CachedDataset, parse_foundry_schema
+from querypilot.trace.schema_cache import CachedDataset, parse_schema_result
 from querypilot.trace.tools import ToolRegistry
 
 QUERY = "query"
@@ -80,14 +80,14 @@ class ToolCall:
         self.result_chars = len(text)
         self.output = text[:_KEPT_OUTPUT]
         if self.kind == SCHEMA:
-            self.dataset = None if is_error else parse_foundry_schema(text)
+            self.dataset = None if is_error else parse_schema_result(text)
             self.status = OK if self.dataset else ("error" if is_error else OK)
             return
         outcome = classify_output(text, is_error=is_error)
         self.status, self.error_class = outcome.status, outcome.error_class
         self.row_count, self.spilled = outcome.row_count, outcome.spilled
         if outcome.status == OK:
-            self.header = markdown_header(text[:20000])
+            self.header = result_header(text[:20000])
 
 
 def iter_transcript_files(paths: Iterable[str | Path]) -> Iterator[Path]:
@@ -204,14 +204,13 @@ def _call_from_tool_use(block: dict, registry: ToolRegistry) -> ToolCall | None:
     tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
     spec = registry.query_spec(name)
     if spec is not None:
-        sql = tool_input.get(spec.sql_field)
         return ToolCall(
             call_id=str(block.get("id")),
             tool=name,
             kind=QUERY,
-            sql=sql if isinstance(sql, str) else None,
+            sql=spec.query_sql(tool_input),
             dialect=spec.dialect,
-            params={k: v for k, v in tool_input.items() if k != spec.sql_field and small_value(v)},
+            params={k: v for k, v in tool_input.items() if k not in spec.input_fields and small_value(v)},
         )
     if registry.schema_spec(name) is not None:
         return ToolCall(

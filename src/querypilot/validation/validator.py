@@ -18,6 +18,9 @@ from querypilot.core.types import (
     ValidationResult,
 )
 
+# Registers the ``foundry`` sqlglot dialect (Ontology SQL).
+from querypilot.trace.foundry_sql import FOUNDRY_DIALECT, ontology_sql_problems
+
 _QUERY_TYPES = (exp.Select, exp.Union, exp.Intersect, exp.Except)
 _SET_OPERATION_TYPES = (exp.Union, exp.Intersect, exp.Except)
 # sqlglot renamed ScopeType.UNION to SET_OPERATION; support both.
@@ -148,6 +151,12 @@ class SQLValidator:
                     message="No nested write or administrative operation found.",
                 )
             )
+
+        if self.config.dialect == FOUNDRY_DIALECT:
+            # Ontology SQL rejects some Spark functions; report them before the engine does.
+            for problem in ontology_sql_problems(sql, expression)[0]:
+                errors.append(problem)
+                checks.append(PolicyCheck(name="dialect_support", passed=False, message=problem, severity="medium"))
 
         function_error = _function_policy_error(expression, self.config)
         if function_error is not None:
@@ -584,6 +593,10 @@ class _ScopeResolver:
 
         for current in _lookup_chain(scope):
             sources = _selected_sources(current)
+            if _in_join_condition(current, column):
+                # A SEMI/ANTI JOIN's table is not selectable, but its ON clause reads it.
+                for source_name, source in current.sources.items():
+                    sources.setdefault(source_name.lower(), source)
             if qualifier is not None:
                 if qualifier in sources:
                     return self._resolve_in_source(sources[qualifier], name)
@@ -599,6 +612,10 @@ class _ScopeResolver:
                 # expression is resolved with the projection.
                 return _Resolution()
 
+        if any(current.expression.args.get("laterals") for current in _lookup_chain(scope)):
+            # LATERAL VIEW explode(...) t AS c adds names the schema cannot know; leave them unjudged.
+            self.complete = False
+            return _Resolution()
         if qualifier is not None:
             return _Resolution(error=f"Unknown table qualifier: {column.table}")
         return _Resolution(error=f"Unknown column: {name}")
@@ -635,6 +652,10 @@ class _ScopeResolver:
         return outputs
 
     def _resolve_in_source(self, source: exp.Table | Scope, name: str) -> _Resolution:
+        if isinstance(source, Scope) and isinstance(source.expression, exp.Lateral):
+            # A LATERAL VIEW alias: its columns come from a generator, not the schema.
+            self.complete = False
+            return _Resolution()
         if isinstance(source, exp.Table):
             table = self.table_for(source)
             if table is None or table.get_column(name) is None:
@@ -735,6 +756,15 @@ def _own_columns(scope: Scope) -> list[exp.Column]:
         for column in scope.columns
         if column.find_ancestor(*_QUERY_TYPES) is scope.expression
     ]
+
+
+def _in_join_condition(scope: Scope, column: exp.Column) -> bool:
+    join = column.find_ancestor(exp.Join)
+    return (
+        join is not None
+        and join.parent is scope.expression
+        and (join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
+    )
 
 
 def _is_group_by_alias(scope: Scope, column: exp.Column, name: str) -> bool:
