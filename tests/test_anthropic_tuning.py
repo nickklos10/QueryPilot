@@ -59,7 +59,7 @@ def test_model_that_thinks_by_default_gets_a_thinking_sized_budget() -> None:
     request = _request("claude-haiku-5-5")
 
     assert "thinking" not in request
-    assert "output_config" not in request
+    assert "effort" not in request["output_config"]
     assert request["max_tokens"] == THINKING_MAX_TOKENS
 
 
@@ -91,7 +91,7 @@ def test_adaptive_thinking_and_effort_are_sent() -> None:
     request = _request("claude-sonnet-4-6", thinking="adaptive", effort="low")
 
     assert request["thinking"] == {"type": "adaptive"}
-    assert request["output_config"] == {"effort": "low"}
+    assert request["output_config"]["effort"] == "low"
     assert request["max_tokens"] == THINKING_MAX_TOKENS
 
 
@@ -179,3 +179,24 @@ def test_matrix_specs_take_effort_and_thinking_options() -> None:
 def test_matrix_spec_options_are_validated(value: str, message: str) -> None:
     with pytest.raises(MatrixError, match=message):
         parse_generator_specs(value)
+
+
+def test_current_models_get_the_answer_as_schema_json() -> None:
+    request = _request("claude-haiku-5-5", thinking="off")
+    output_format = request["output_config"]["format"]
+    assert output_format["type"] == "json_schema"
+    assert output_format["schema"]["required"] == ["sql", "explanation"]
+    assert output_format["schema"]["additionalProperties"] is False
+
+
+def test_older_models_are_asked_for_json_in_the_prompt_only() -> None:
+    assert "output_config" not in _request("claude-sonnet-4-20250514")
+
+
+def test_json_wrapped_in_prose_is_still_read() -> None:
+    from querypilot.generation.llm import _generated_from_text
+
+    text = 'Here is the query:\n```json\n{"sql": "SELECT 1", "explanation": "one"}\n```\nIt counts rows.'
+    assert _generated_from_text("q", text).sql == "SELECT 1"
+    assert _generated_from_text("q", 'Sure. {"note": 1} then {"sql": "SELECT 2"}').sql == "SELECT 2"
+    assert _generated_from_text("q", "no json here").sql is None
