@@ -40,8 +40,23 @@ _SQLGLOT_DIALECTS = {"postgresql": "postgres", "mssql": "tsql", "mariadb": "mysq
 
 
 class SQLGenerationPrompt(BaseModel):
+    """One generation call's prompt, ordered for prompt caching.
+
+    ``instructions`` and ``context`` (the schema and business rules) depend only
+    on the schema, the dialect and ``max_rows``, so they are byte-identical for
+    every question and every repair on the same schema: providers can cache
+    them. ``request`` holds what changes per call (the question, and for a
+    repair the previous SQL and feedback). ``user_prompt`` is
+    ``context`` followed by ``request``.
+    """
+
     instructions: str
-    user_prompt: str
+    context: str
+    request: str
+
+    @property
+    def user_prompt(self) -> str:
+        return f"{self.context}\n\n{self.request}"
 
 
 def dialect_display_name(dialect: str) -> str:
@@ -55,7 +70,7 @@ def build_sql_generation_prompt(
     validation_errors: list[str] | None = None,
     previous_sql: str | None = None,
 ) -> SQLGenerationPrompt:
-    """Build the system instructions and user prompt for one generation call.
+    """Build the instructions, the cacheable schema context and the per-call request.
 
     When ``previous_sql`` is given this is a repair call, and
     ``validation_errors`` carries the feedback lines QueryPilot collected when
@@ -78,23 +93,18 @@ def build_sql_generation_prompt(
         f"The maximum row limit is {max_rows}; include a LIMIT no larger than that "
         "unless the query is an aggregate that returns one row. "
         'Return only JSON: {"sql": "<the SQL, nothing else>", "explanation": '
-        '"<one short sentence>"}. Put no prose or markdown in the sql value.'
+        '"<one short sentence>"}. Put no prose or markdown in the sql value. '
+        "When you are given a previous attempt to review, keep it if it is already "
+        "correct, otherwise return a corrected query."
     )
-    if previous_sql:
-        instructions += (
-            " You are reviewing a previous attempt: keep it if it is already correct, "
-            "otherwise return a corrected query."
-        )
 
-    parts = [
-        f"Question: {question}",
-        "",
-        f"Schema ({dialect}):",
-        build_schema_context(schema),
-    ]
+    context_parts = [f"Schema ({dialect}):", build_schema_context(schema)]
     if schema.hints:
-        parts.extend(["", "Business rules / hints:"])
-        parts.extend(f"- {hint}" for hint in schema.hints)
+        context_parts.extend(["", "Business rules / hints:"])
+        context_parts.extend(f"- {hint}" for hint in schema.hints)
+    context = "\n".join(context_parts)
+
+    parts = [f"Question: {question}"]
     if previous_sql:
         parts.extend(["", "Previous SQL:", previous_sql.strip()])
         if validation_errors:
@@ -120,9 +130,9 @@ def build_sql_generation_prompt(
     elif validation_errors:
         parts.extend(["", "Notes from checking an earlier query:"])
         parts.extend(f"- {line}" for line in validation_errors)
-    user_prompt = "\n".join(parts)
-    require_size(user_prompt, MAX_PROMPT_BYTES, "SQL generation prompt")
-    return SQLGenerationPrompt(instructions=instructions, user_prompt=user_prompt)
+    prompt = SQLGenerationPrompt(instructions=instructions, context=context, request="\n".join(parts))
+    require_size(prompt.user_prompt, MAX_PROMPT_BYTES, "SQL generation prompt")
+    return prompt
 
 
 def build_schema_context(schema: DatabaseSchema) -> str:

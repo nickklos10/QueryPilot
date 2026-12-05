@@ -49,6 +49,8 @@ class SuiteReport(BaseModel):
     repair_rate: float
     first_pass_rate: float
     avg_repair_attempts: float
+    # Misspelled columns fixed without a model call, over all cases.
+    deterministic_repairs: int = 0
 
     avg_latency_ms: int
     p50_latency_ms: int
@@ -62,6 +64,13 @@ class SuiteReport(BaseModel):
     total_prompt_tokens: int
     total_completion_tokens: int
     estimated_cost_usd: float
+
+    # Prompt caching: tokens read from and written to the provider's cache, and
+    # the share of prompt tokens served from it (over the cases whose responses
+    # reported cache usage). None when no response reported it.
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    cache_hit_rate: float | None = None
 
     # Cost per correct answer counts every case's cost (failures cost money too)
     # against the cases whose result matched gold. Both are None when any
@@ -203,6 +212,7 @@ def _build_report(
         6,
     )
 
+    cache = _cache_stats(results)
     cost_unknown_cases = sum(1 for r in results if not r.cost_known)
     cost_per_correct, correct_per_dollar = _cost_per_correct(
         total_cost=estimated_cost,
@@ -241,6 +251,7 @@ def _build_report(
         repair_rate=repair_rate,
         first_pass_rate=first_pass_rate,
         avg_repair_attempts=round(avg_repair_attempts, 3),
+        deterministic_repairs=sum(r.deterministic_repairs for r in results),
         avg_latency_ms=avg_latency_ms,
         p50_latency_ms=p50_latency_ms,
         p95_latency_ms=p95_latency_ms,
@@ -251,6 +262,7 @@ def _build_report(
         total_prompt_tokens=total_prompt,
         total_completion_tokens=total_completion,
         estimated_cost_usd=estimated_cost,
+        **cache,
         correct_answers=correctness_passed,
         cost_unknown_cases=cost_unknown_cases,
         cost_per_correct_usd=cost_per_correct,
@@ -262,6 +274,25 @@ def _build_report(
         threshold_violations=threshold_violations,
         case_results=results,
     )
+
+
+def _cache_stats(results: list[CaseResult]) -> dict[str, Any]:
+    usages = [
+        r.token_usage
+        for r in results
+        if r.token_usage is not None
+        and (r.token_usage.cache_read_tokens is not None or r.token_usage.cache_write_tokens is not None)
+    ]
+    if not usages:
+        return {}
+    read = sum(u.cache_read_tokens or 0 for u in usages)
+    write = sum(u.cache_write_tokens or 0 for u in usages)
+    prompt = sum(u.prompt_tokens for u in usages)
+    return {
+        "cache_read_tokens": read,
+        "cache_write_tokens": write,
+        "cache_hit_rate": read / prompt if prompt else None,
+    }
 
 
 def _cascade_stats(results: list[CaseResult]) -> dict[str, Any]:

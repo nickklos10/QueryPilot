@@ -62,6 +62,8 @@ class CaseResult(BaseModel):
     execution_passed: bool = False
 
     repair_attempts: int = 0
+    # Misspelled columns fixed without a model call.
+    deterministic_repairs: int = 0
     validation_errors: list[str] = Field(default_factory=list)
     rowset_match: RowsetMatch | None = None
 
@@ -186,6 +188,7 @@ def _run_question_case(
     # so eval numbers measure exactly what users get.
     run = qp._generate_and_run(question)
     result = _score_question_case(case, qp, comparison, run, timings)
+    result.deterministic_repairs = run.deterministic_repairs
     if run.attempts is not None and run.attempts.cascade:
         result.tier = run.tier
         result.escalated = run.escalated

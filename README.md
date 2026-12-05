@@ -386,6 +386,17 @@ AnthropicSQLGenerator(model="claude-haiku-5-5", effort="low", thinking="off")
 
 `effort` is `low` to `max` and `None` keeps the model's default. `thinking` is `"default"` (send nothing), `"adaptive"` or `"off"`. `"off"` is sent the way each model accepts it: `between_tools` on Sonnet 5.5, `disabled` elsewhere. It is refused for models that can't turn thinking off (Opus 5.5, Fable): use a lower effort there. A response cut off at `max_tokens` or refused comes back as a generation error that says so, not as invalid JSON. The same settings work as `--effort` / `--thinking` on `ask`, `serve`, `mcp` and `eval run`, as `generator.effort` / `generator.thinking` in `querypilot.yaml`, and as `@` options on `eval matrix` entries (`anthropic:claude-sonnet-5-5@low`, `anthropic:claude-haiku-5-5@low+nothink`).
 
+### Prompt caching and free repairs
+
+Every prompt now begins with the same block: the instructions, the schema DDL and the business rules. The question and any repair feedback come after it, so retries and repairs on the same schema resend identical leading text.
+
+- **Anthropic:** the schema block carries a `cache_control` breakpoint, so the instructions and schema are cached together. QueryPilot leaves the marker off when the block is shorter than the model's minimum cacheable length (512 tokens on Claude 5-family models, 1,024 to 4,096 on older ones). The schema stays in the user turn rather than the system prompt because it includes values and comments read from the database.
+- **OpenAI and OpenAI-compatible endpoints:** the shared block leads the input, so their automatic prefix caching applies.
+- **Cost tracking:** cache reads and writes are recorded in `TokenUsage` (`cache_read_tokens`, `cache_write_tokens`) and priced separately. For Anthropic models, reads cost 0.1× the input price (0.05× on Opus 5.5 and Sonnet 5.5) and writes cost 1.25×. OpenAI cached tokens are billed at the full input price until their discount is confirmed.
+- **Reports:** `SuiteReport.cache_hit_rate` is the share of prompt tokens read from the cache.
+
+A misspelled column is fixed without calling the model. This applies when validation's only error is one unknown column and exactly one column in the query's tables is a close match, such as `customer_nme` → `customer_name`. QueryPilot renames the column in place and validates the query again, and the fix uses none of the attempt budget. It is audited as a `repair_sql` record with `details.repair = "deterministic"`, and eval reports count these fixes. Ambiguous or distant names still go to the model with a "did you mean" hint.
+
 ### Model cascade
 
 A cascade sends each question to a cheap model first and calls the large one only when QueryPilot's own checks fail. Those checks are the validator, the database and the empty-result review, and they cost nothing:

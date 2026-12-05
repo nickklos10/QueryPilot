@@ -163,13 +163,15 @@ def test_empty_result_accepted_without_attempts_left(demo_db_url: str) -> None:
 
 
 def test_validation_feedback_includes_did_you_mean(demo_db_url: str) -> None:
-    generator = ScriptedGenerator("SELECT customer_nme FROM customers", GOOD_SQL)
+    # Too far from customer_name for a deterministic rename (see test_autofix), so
+    # the model gets the error and the hint.
+    generator = ScriptedGenerator("SELECT custmer FROM customers", GOOD_SQL)
     qp = QueryPilot.connect(demo_db_url, generator=generator)
 
     qp.ask("Customer names")
 
     errors = generator.repairs[0][1].errors
-    assert errors[0] == "Unknown column: customer_nme"
+    assert errors[0] == "Unknown column: custmer"
     assert any(
         line.startswith("Hint:") and "did you mean customers.customer_name" in line
         for line in errors

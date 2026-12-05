@@ -48,6 +48,7 @@ from querypilot.schema.enrich import enrich_schema
 from querypilot.schema.pruning import prune_schema, visible_schema
 from querypilot.schema.sampling import apply_samples, cached_samples, clear_sample_cache
 from querypilot.schema.search import search_schema as search_schema_impl
+from querypilot.validation.autofix import fix_unknown_column
 from querypilot.validation.feedback import (
     clean_db_message,
     clean_error,
@@ -59,6 +60,8 @@ from querypilot.validation.validator import SQLValidator
 
 # How much larger the schema context gets when the model cannot answer from a pruned one.
 _EXPANDED_BUDGET_FACTOR = 4
+# Deterministic column renames per question (each one fixes one misspelled column).
+_MAX_DETERMINISTIC_REPAIRS = 3
 
 class SQLValidationError(ValueError):
     """An execution request rejected by the SQL validator."""
@@ -437,6 +440,30 @@ class QueryPilot:
 
             outcome: str
             if not validation.valid or validation.rewritten_sql is None:
+                fix = (
+                    fix_unknown_column(validation.errors, hint_schema, sql)
+                    if run.deterministic_repairs < _MAX_DETERMINISTIC_REPAIRS
+                    else None
+                )
+                if fix is not None:
+                    # One misspelled column with a single close match: rename it and
+                    # validate again, without a model call or an attempt.
+                    run.deterministic_repairs += 1
+                    self._write_audit_record(
+                        operation="repair_sql",
+                        question=question,
+                        sql=fix.sql,
+                        executed=False,
+                        details={
+                            "repair": "deterministic",
+                            "column": fix.column,
+                            "replacement": fix.replacement,
+                        },
+                        tier=attempts.label,
+                    )
+                    generated = generated.model_copy(update={"sql": fix.sql})
+                    run.generated = generated
+                    continue
                 # The model sees errors without the names of hidden tables and columns;
                 # the audit record (audit_error) keeps the originals.
                 errors = public_errors(validation.errors)
@@ -648,6 +675,8 @@ class _GenerationRun:
     error: str | None = None
     audit_error: str | None = None
     repair_attempts: int = 0
+    # Misspelled columns renamed without a model call (validation.autofix).
+    deterministic_repairs: int = 0
     # Feedback sent with each repair request, in order.
     feedback: list[list[str]] = field(default_factory=list)
     generate_ms: int = 0

@@ -8,6 +8,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Prompt caching.** The generation prompt is split into a stable prefix
+  (instructions, schema, business rules) and a per-call request (question,
+  previous SQL, feedback). `AnthropicSQLGenerator` sends the schema as a
+  cached user-turn block (`cache_control`, skipped below the model's minimum
+  cacheable length); the OpenAI generators lead with the prefix so automatic
+  prefix caching applies. `TokenUsage` gains `cache_read_tokens` and
+  `cache_write_tokens`, priced at the provider's cache rates (`CACHE_PRICING`);
+  `prompt_tokens` now counts cached tokens too. `SuiteReport` gains
+  `cache_read_tokens`, `cache_write_tokens` and `cache_hit_rate`.
+- **Deterministic column repair.** When the only validation error is one
+  unknown column with a single close match in the query's tables, `ask`
+  renames it and validates again without a model call (audited as
+  `repair_sql` with `details.repair: deterministic`; counted in
+  `deterministic_repairs` on eval cases and reports).
 - **Model cascade.** `CascadeSQLGenerator` tries a cheap model first and
   escalates to the next tier only when a tier's attempts end in no SQL, a
   validation error, a database error or an empty result (`escalate_on`, all
@@ -218,6 +232,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Generation prompts now put the schema and business rules before the
+  question (previously the question came first), and the "reviewing a previous
+  attempt" instruction moved from a repair-only system-prompt suffix into the
+  standing instructions, so the system prompt no longer differs between
+  generation and repair. `SQLGenerationPrompt` has `context` and `request`
+  fields; `user_prompt` is now a property joining them.
 - The ask loop's wider-schema retry (after a "no SQL" answer on a pruned
   schema) now runs at most once per question instead of repeating with the
   same context.
