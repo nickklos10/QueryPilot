@@ -340,7 +340,7 @@ def render_config_template(database_url: str | None, tables: list[str]) -> str:
             "",
             "generator:",
             "  provider: auto   # auto | openai | anthropic | openai-compatible | demo",
-            "  # model: gpt-5.1",
+            "  # model: gpt-6.2-sol",
             "  # Model cascade: the cheap tier answers first; the next tier is called only when",
             "  # a tier's attempts end in no SQL, a validation or database error, or an empty",
             "  # result. Replaces provider/model above.",

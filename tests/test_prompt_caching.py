@@ -175,23 +175,41 @@ def test_anthropic_cache_usage_is_parsed_and_priced_per_part() -> None:
     assert case.estimated_usd == pytest.approx(write_call + last.estimated_usd)
 
 
-def test_openai_cached_tokens_are_recorded_and_billed_at_the_input_price() -> None:
-    usage = SimpleNamespace(
-        input_tokens=3000, output_tokens=40, input_tokens_details=SimpleNamespace(cached_tokens=2048)
-    )
+def _openai_cached(usage: SimpleNamespace, model: str) -> TokenUsage:
     response = SimpleNamespace(output_text='{"sql": "SELECT 1", "explanation": "x"}', usage=usage)
     client = SimpleNamespace(responses=SimpleNamespace(create=lambda **_: response))
-    generator = OpenAISQLGenerator(client=client, model="gpt-5.4")
+    generator = OpenAISQLGenerator(client=client, model=model)
     tracker = OpenAICostTracker()
     tracker.wrap(generator)
     try:
         generator.generate("q", _schema(), 10)
-        usage_seen = tracker.last_usage()
+        return tracker.last_usage()
     finally:
         tracker.restore()
 
-    assert (usage_seen.prompt_tokens, usage_seen.cache_read_tokens) == (3000, 2048)
-    assert usage_seen.estimated_usd == pytest.approx(estimate_usd("gpt-5.4", 3000, 40))
+
+def test_openai_cache_reads_and_writes_are_recorded_and_priced_per_part() -> None:
+    details = SimpleNamespace(cached_tokens=2048, cache_write_tokens=512)
+    usage = SimpleNamespace(input_tokens=3000, output_tokens=40, input_tokens_details=details)
+
+    seen = _openai_cached(usage, "gpt-6.2-sol")
+
+    assert (seen.prompt_tokens, seen.cache_read_tokens, seen.cache_write_tokens) == (3000, 2048, 512)
+    # gpt-6.2-sol: $0.002 / 1K input, $0.010 / 1K output; reads 0.05x, 30m writes 1.25x.
+    expected = 0.44 * 0.002 + 2.048 * 0.002 * 0.05 + 0.512 * 0.002 * 1.25 + 0.04 * 0.010
+    assert seen.estimated_usd == pytest.approx(round(expected, 6))
+    assert seen.estimated_usd < estimate_usd("gpt-6.2-sol", 3000, 40)
+
+
+def test_openai_cache_reads_without_reported_writes_still_get_the_read_discount() -> None:
+    details = SimpleNamespace(cached_tokens=2048)
+    usage = SimpleNamespace(input_tokens=3000, output_tokens=40, input_tokens_details=details)
+
+    seen = _openai_cached(usage, "gpt-6-astra")
+
+    assert (seen.cache_read_tokens, seen.cache_write_tokens) == (2048, None)
+    # gpt-6-astra: $0.010 / 1K input, $0.050 / 1K output; reads 0.1x.
+    assert seen.estimated_usd == pytest.approx(0.952 * 0.010 + 2.048 * 0.010 * 0.1 + 0.04 * 0.050)
 
 
 def test_suite_cache_hit_rate_covers_cases_that_reported_cache_usage() -> None:

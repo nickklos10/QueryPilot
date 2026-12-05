@@ -28,7 +28,7 @@ from _common import demo_database_url
 
 from querypilot import QueryPilot
 
-MODEL = "gpt-5.1"
+MODEL = "gpt-6.2-sol"
 QUESTION = "Which customer has the highest ARR? Use the database."
 
 

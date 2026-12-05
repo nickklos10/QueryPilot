@@ -5,7 +5,7 @@ Most agent frameworks build a tool from a function's name, type hints and docstr
 anywhere without an adapter::
 
     from pydantic_ai import Agent
-    agent = Agent("openai:gpt-5", tools=as_functions(qp))
+    agent = Agent("openai:gpt-6.2-sol", tools=as_functions(qp))
 """
 from __future__ import annotations
 

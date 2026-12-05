@@ -26,7 +26,7 @@ Then run any example from the repo root, e.g.:
 | Example | What it shows | How to run | Needs a key? |
 | --- | --- | --- | --- |
 | [`01_quickstart.py`](01_quickstart.py) | Connect to the demo fixture, `execute_sql`, offline `ask()`, print validation risk level | `python examples/01_quickstart.py` | No |
-| [`02_openai_tool_use.py`](02_openai_tool_use.py) | `as_openai_tools()` wired into an OpenAI (`gpt-5.1`) tool-use loop | `pip install -e ".[openai]"` then `python examples/02_openai_tool_use.py` | `OPENAI_API_KEY` |
+| [`02_openai_tool_use.py`](02_openai_tool_use.py) | `as_openai_tools()` wired into an OpenAI (`gpt-6.2-sol`) tool-use loop | `pip install -e ".[openai]"` then `python examples/02_openai_tool_use.py` | `OPENAI_API_KEY` |
 | [`03_anthropic_tool_use.py`](03_anthropic_tool_use.py) | `as_anthropic_tools()` wired into an Anthropic (`claude-sonnet-5`) tool-use loop | `pip install -e ".[anthropic]"` then `python examples/03_anthropic_tool_use.py` | `ANTHROPIC_API_KEY` |
 | [`04_access_control.py`](04_access_control.py) | `AccessPolicy`: blocked columns, row filter, masking — a rejected query and a masked result | `python examples/04_access_control.py` | No |
 | [`05_custom_eval_suite/`](05_custom_eval_suite/) | A custom YAML suite (3 correctness + 1 safety case) run with `querypilot eval run` / `check` | `bash examples/05_custom_eval_suite/run.sh` | No |

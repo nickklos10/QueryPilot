@@ -20,7 +20,7 @@ from querypilot.generation.sql_generator import DemoSQLGenerator, SQLGenerator
 
 GENERATOR_NAMES = ("demo", "openai", "anthropic", "openai-compatible")
 
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_MODEL = "gpt-6.2-sol"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
 DEFAULT_LOCAL_MODEL = "llama3.1"
 

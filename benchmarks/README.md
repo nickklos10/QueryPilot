@@ -126,7 +126,7 @@ querypilot eval run --suite benchmarks/saaspulse --generator demo \
 querypilot eval run --suite benchmarks/saaspulse \
   --generator anthropic --model claude-opus-4-8 --report reports/opus.json
 querypilot eval run --suite benchmarks/saaspulse \
-  --generator openai --model gpt-5.1 --report reports/gpt51.json
+  --generator openai --model gpt-6.2-sol --report reports/gpt62sol.json
 
 # Open weights at $0 marginal cost via an OpenAI-compatible endpoint:
 querypilot eval run --suite benchmarks/saaspulse \
