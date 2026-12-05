@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -10,7 +11,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Connection, Engine, make_url
 from sqlalchemy.exc import NoSuchModuleError
 
-from querypilot.connectors.base import BaseConnector
+from querypilot.connectors.base import BaseConnector, _bound
 from querypilot.core.limits import MAX_RESULT_BYTES
 from querypilot.core.types import DatabaseSchema
 
@@ -73,7 +74,14 @@ class SQLAlchemyConnector(BaseConnector):
 
         return introspect_engine(self.engine, self.dialect, self.schemas)
 
-    def execute_readonly(self, sql: str) -> tuple[list[dict], int]:
+    def execute_readonly(
+        self, sql: str, params: Mapping[str, Any] | None = None, *, role: str | None = None
+    ) -> tuple[list[dict], int]:
+        if role and self.backend not in {"postgresql", "redshift"}:
+            raise ValueError(
+                f"db_role applies to Postgres only, not {self.backend}; give the identity "
+                "its own database_url (e.g. with an OAuth token) instead."
+            )
         with self.engine.connect() as conn:
             transaction = conn.begin()
             resets: list[str] = []
@@ -81,11 +89,13 @@ class SQLAlchemyConnector(BaseConnector):
                 resets = self._reset_statements(conn)
                 for statement in self._session_statements(conn):
                     conn.execute(text(statement))
+                if role:
+                    conn.execute(text(f"SET LOCAL ROLE {conn.dialect.identifier_preparer.quote_identifier(role)}"))
                 with self._timeout(conn):
                     statement = text(sql)
                     if conn.dialect.supports_server_side_cursors:
                         statement = statement.execution_options(yield_per=1)
-                    with conn.execute(statement) as result:
+                    with conn.execute(statement, *_bound(params)) as result:
                         rows = self.rows_to_dicts(list(result.keys()), result, max_bytes=MAX_RESULT_BYTES)
             finally:
                 try:

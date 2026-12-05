@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import threading
 from typing import Any
 
 from querypilot import QueryPilot
@@ -24,6 +25,12 @@ def create_mcp_server(
 
     Works with mcp 2.x (``MCPServer``) and 1.x (``FastMCP``). Every tool is annotated
     read-only and returns errors as ``{"ok": False, "error", "hints"}`` instead of raising.
+
+    When ``querypilot.identities`` gives identities bearer tokens, HTTP clients
+    must send one (``Authorization: Bearer ...``) and each tool call runs as that
+    identity: its access policy, attributes and database role, with its name as
+    the audit actor. Over stdio the server acts for the client it was built for
+    (``querypilot mcp --user NAME``).
     """
     server_cls = fastmcp_cls or _load_server_cls()
     toolkit = querypilot.toolkit(**toolkit_options)
@@ -31,6 +38,10 @@ def create_mcp_server(
     if _accepts(server_cls, "stateless_http"):
         # mcp 1.x configures HTTP behaviour on the constructor; 2.x moved it to run().
         kwargs.update(stateless_http=True, json_response=True)
+    registry = querypilot.identities
+    if registry is not None and any(settings.token for settings in registry.settings.values()):
+        kwargs.update(_token_auth(registry))
+        toolkit = _CallerToolkit(querypilot, toolkit, toolkit_options)
     server = server_cls(name, **kwargs)
 
     for tool in toolkit.tools:
@@ -44,6 +55,60 @@ def create_mcp_server(
         options = {key: value for key, value in options.items() if _accepts(server.tool, key)}
         server.tool(**options)(_compact_tool_function(toolkit, tool))
     return server
+
+
+class _IdentityTokenVerifier:
+    """Accept the bearer tokens of ``identities`` in querypilot.yaml; the identity is the client id."""
+
+    def __init__(self, registry: Any) -> None:
+        self.registry = registry
+
+    async def verify_token(self, token: str) -> Any:
+        from mcp.server.auth.provider import AccessToken
+
+        identity = self.registry.by_token(token)
+        if identity is None:
+            return None
+        return AccessToken(token=token, client_id=identity.name, scopes=[], subject=identity.name)
+
+
+def _token_auth(registry: Any) -> dict[str, Any]:
+    from mcp.server.auth.settings import AuthSettings
+
+    # Static tokens, not an OAuth server: these URLs only fill the resource metadata,
+    # and the tokens carry no audience to check against them.
+    settings: dict[str, Any] = {"issuer_url": "http://127.0.0.1", "resource_server_url": "http://127.0.0.1/mcp"}
+    if "validate_token_resource" in AuthSettings.model_fields:
+        settings["validate_token_resource"] = False
+    return {"token_verifier": _IdentityTokenVerifier(registry), "auth": AuthSettings(**settings)}
+
+
+class _CallerToolkit:
+    """Dispatch each tool call to a toolkit acting for the caller whose token the request carried."""
+
+    def __init__(self, querypilot: QueryPilot, toolkit: QueryPilotToolkit, options: dict[str, Any]) -> None:
+        self._querypilot = querypilot
+        self._options = options
+        self.tools = toolkit.tools
+        self._toolkits: dict[str, QueryPilotToolkit] = {}
+        self._lock = threading.Lock()
+
+    def dispatch(self, name: str, arguments: Any) -> dict[str, Any]:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+
+        access = get_access_token()
+        if access is None:
+            # stdio (no HTTP auth): the caller the server was built for (``--user``).
+            key, client = "", self._querypilot
+        else:
+            identity = self._querypilot.identities.get(access.client_id)
+            key, client = access.client_id, None
+        with self._lock:
+            toolkit = self._toolkits.get(key)
+            if toolkit is None:
+                toolkit = (client or self._querypilot.as_user(identity)).toolkit(**self._options)
+                self._toolkits[key] = toolkit
+        return toolkit.dispatch(name, arguments)
 
 
 def _compact_tool_function(toolkit: QueryPilotToolkit, tool: QueryPilotTool) -> Any:

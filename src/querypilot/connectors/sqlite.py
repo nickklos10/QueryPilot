@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 
-from querypilot.connectors.base import BaseConnector
+from querypilot.connectors.base import BaseConnector, _bound
 from querypilot.core.limits import MAX_RESULT_BYTES
 from querypilot.core.types import DatabaseSchema
 
@@ -34,14 +36,18 @@ class SQLiteConnector(BaseConnector):
 
         return introspect_engine(self.engine, "sqlite")
 
-    def execute_readonly(self, sql: str) -> tuple[list[dict], int]:
+    def execute_readonly(
+        self, sql: str, params: Mapping[str, Any] | None = None, *, role: str | None = None
+    ) -> tuple[list[dict], int]:
+        if role:
+            raise ValueError("SQLite has no roles; db_role applies to Postgres only.")
         with self.engine.connect() as conn:
             conn.connection.set_progress_handler(
                 _timeout_handler(self.timeout_seconds),
                 1000,
             )
             try:
-                with conn.execute(text(sql)) as result:
+                with conn.execute(text(sql), *_bound(params)) as result:
                     rows = self.rows_to_dicts(list(result.keys()), result, max_bytes=MAX_RESULT_BYTES)
             finally:
                 conn.connection.set_progress_handler(None, 0)

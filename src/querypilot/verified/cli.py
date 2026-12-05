@@ -27,6 +27,14 @@ def add_verified_parser(subparsers) -> None:
     add = sub.add_parser("add", help="Validate SQL against the database and store it as an approved answer.")
     add.add_argument("--question", required=True)
     add.add_argument("--sql", required=True)
+    add.add_argument(
+        "--policy",
+        default=None,
+        help=(
+            "Serve the entry only to callers under this access_policies rule (default: the "
+            "--user's policy, or every caller when access_policies is not set)."
+        ),
+    )
     _add_approver_arg(add)
     _add_store_arg(add)
     add_connection_args(add, generator=False)
@@ -89,7 +97,14 @@ def _add(args: argparse.Namespace, store: VerifiedStore) -> int:
 
     qp = _connect(args)
     try:
-        entry = add_verified(qp, store, args.question, args.sql, approved_by=args.approved_by or _login_name())
+        entry = add_verified(
+            qp,
+            store,
+            args.question,
+            args.sql,
+            approved_by=args.approved_by or _login_name(),
+            policy=args.policy or qp.config.policy_name,
+        )
     except ValueError as exc:
         raise SystemExit(f"Not added: {exc}") from exc
     print(f"Added verified query {entry.id} (tables: {', '.join(entry.tables)}) to {store.path}")
@@ -134,6 +149,7 @@ def _list(args: argparse.Namespace, store: VerifiedStore) -> int:
                 "approved_by": entry.approved_by,
                 "approved_at": entry.approved_at.isoformat() if entry.approved_at else None,
                 "source": entry.source,
+                "policy": entry.policy,
             }
             for entry, stale in rows
         ]

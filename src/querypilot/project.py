@@ -9,7 +9,12 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from querypilot.access import AccessPolicy
+from querypilot.access import (
+    AccessPolicy,
+    IdentityRegistry,
+    IdentitySettings,
+    PolicyRule,
+)
 from querypilot.core.types import MetricDefinition
 
 CONFIG_FILENAMES = ("querypilot.yaml", "querypilot.yml", "querypilot.json")
@@ -84,6 +89,16 @@ class ProjectConfig(BaseModel):
     verified: VerifiedSettings = Field(default_factory=VerifiedSettings)
     # Named metrics the model can choose instead of writing SQL (see README "Metrics layer").
     metrics: dict[str, MetricDefinition] = Field(default_factory=dict)
+    # Per-user identity (see README "Per-user identity"): known callers, and the
+    # rules mapping them or their groups to policies. With access_policies set,
+    # a caller no rule matches can read nothing.
+    identities: dict[str, IdentitySettings] = Field(default_factory=dict)
+    access_policies: list[PolicyRule] = Field(default_factory=list)
+
+    def identity_registry(self) -> IdentityRegistry | None:
+        if not self.identities and not self.access_policies:
+            return None
+        return IdentityRegistry(self.identities, self.access_policies)
 
 
 def find_config(start: str | Path | None = None) -> Path | None:
@@ -177,6 +192,10 @@ def connect_project(config: ProjectConfig, **overrides: Any):
         kwargs["generator"] = build_generator(config.generator)
     if "metrics" not in kwargs and config.metrics:
         kwargs["metrics"] = config.metrics
+    if "identities" not in kwargs:
+        registry = config.identity_registry()
+        if registry is not None:
+            kwargs["identities"] = registry
     if "verified" not in kwargs and config.verified.path:
         kwargs["verified"] = config.verified.path
         kwargs.setdefault("verified_examples", config.verified.examples)

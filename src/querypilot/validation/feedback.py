@@ -61,6 +61,11 @@ _RESTRICTED_PREFIXES = (
     "Column is not allowed by access policy:",
     "Blocked table referenced:",
     "Table is not in allowed_tables:",
+    "No access policy grants this caller the table:",
+)
+NO_POLICY_PREFIX = "No access policy grants this caller the table:"
+NO_POLICY_PUBLIC_ERROR = (
+    "No access policy grants this user any table; ask the operator to add one to querypilot.yaml."
 )
 INVALID_ROW_FILTER_ERROR = (
     "A row-level filter in the access policy could not be applied to this query; "
@@ -103,7 +108,9 @@ def public_errors(errors: list[str], schema_source: str = "the schema") -> list[
     public: list[str] = []
     for raw in errors:
         error = clean_error(raw)
-        if is_restricted_error(error):
+        if error.startswith(NO_POLICY_PREFIX):
+            error = NO_POLICY_PUBLIC_ERROR
+        elif is_restricted_error(error):
             error = restricted_error(schema_source)
         elif error.startswith("Invalid row filter"):
             error = INVALID_ROW_FILTER_ERROR
@@ -259,6 +266,8 @@ def _hint_for(
             "A column the query uses is restricted for this user; answer using only the "
             "columns in the schema (list them explicitly, do not use SELECT *)."
         )
+    if error.startswith(NO_POLICY_PREFIX):
+        return NO_POLICY_PUBLIC_ERROR
     if error.startswith(("Blocked table referenced:", "Table is not in allowed_tables:")):
         return (
             "A table the query uses is restricted for this user; answer using the "

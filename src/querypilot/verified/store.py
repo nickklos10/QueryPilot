@@ -4,6 +4,12 @@ An approved entry answers its question directly (``QueryPilot.ask`` skips the
 model, though the SQL still goes through validation, the access policy and
 execution) and serves as a few-shot example for similar questions.
 
+An entry may be scoped to one access policy (``policy``, the name of an
+``access_policies`` rule): it then answers only callers under that policy, so
+an answer approved for one group of users never reaches another. Entries
+without a policy answer everyone, and their SQL still runs under each
+caller's own policy.
+
 Each entry records a fingerprint of every table its SQL reads (column names
 and types). When a table changes, the entry is stale: it is still offered as
 an example, never served directly.
@@ -51,6 +57,8 @@ CREATE TABLE IF NOT EXISTS verified_queries (
 );
 CREATE INDEX IF NOT EXISTS verified_queries_question ON verified_queries (normalized_question);
 """
+# Columns added after the first release, created on open when missing.
+_ADDED_COLUMNS = {"policy": "TEXT"}
 
 
 def normalize_question(question: str) -> str:
@@ -89,6 +97,8 @@ class VerifiedQuery:
     created_at: datetime | None = None
     # manual, audit or trace: where the entry came from.
     source: str = "manual"
+    # The access policy whose callers it answers; None: every caller.
+    policy: str | None = None
 
     @property
     def approved(self) -> bool:
@@ -158,6 +168,10 @@ class VerifiedStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock, self._conn:
             self._conn.executescript(_SCHEMA)
+            present = {row[1] for row in self._conn.execute("PRAGMA table_info(verified_queries)")}
+            for column, kind in _ADDED_COLUMNS.items():
+                if column not in present:
+                    self._conn.execute(f"ALTER TABLE verified_queries ADD COLUMN {column} {kind}")
         self._vectors: dict[int, Sequence[float]] = {}
 
     def close(self) -> None:
@@ -175,16 +189,19 @@ class VerifiedStore:
         schema_fingerprint: dict[str, str],
         approved_by: str | None = None,
         source: str = "manual",
+        policy: str | None = None,
     ) -> VerifiedQuery:
-        """Store an approved entry, replacing any entry for the same question."""
+        """Store an approved entry, replacing any entry for the same question and policy."""
         normalized = _require_question(question)
         now = _now()
         with self._lock, self._conn:
-            self._conn.execute("DELETE FROM verified_queries WHERE normalized_question = ?", (normalized,))
+            self._conn.execute(
+                "DELETE FROM verified_queries WHERE normalized_question = ? AND policy IS ?", (normalized, policy)
+            )
             cursor = self._conn.execute(
                 "INSERT INTO verified_queries (question, normalized_question, sql, tables, "
-                "schema_fingerprint, status, approved_by, approved_at, created_at, source) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "schema_fingerprint, status, approved_by, approved_at, created_at, source, policy) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     question.strip(),
                     normalized,
@@ -196,24 +213,27 @@ class VerifiedStore:
                     now,
                     now,
                     source,
+                    policy,
                 ),
             )
             self._vectors.clear()
         return self._require(cursor.lastrowid)
 
-    def propose(self, question: str, sql: str, *, source: str) -> VerifiedQuery | None:
-        """Store an entry awaiting approval; None when the question already has an entry."""
+    def propose(
+        self, question: str, sql: str, *, source: str, policy: str | None = None
+    ) -> VerifiedQuery | None:
+        """Store an entry awaiting approval; None when the question already has one for ``policy``."""
         normalized = _require_question(question)
         with self._lock, self._conn:
             existing = self._conn.execute(
-                "SELECT 1 FROM verified_queries WHERE normalized_question = ?", (normalized,)
+                "SELECT 1 FROM verified_queries WHERE normalized_question = ? AND policy IS ?", (normalized, policy)
             ).fetchone()
             if existing is not None:
                 return None
             cursor = self._conn.execute(
                 "INSERT INTO verified_queries (question, normalized_question, sql, status, "
-                "created_at, source) VALUES (?, ?, ?, ?, ?, ?)",
-                (question.strip(), normalized, _require_sql(sql), PROPOSED, _now(), source),
+                "created_at, source, policy) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (question.strip(), normalized, _require_sql(sql), PROPOSED, _now(), source, policy),
             )
         return self._require(cursor.lastrowid)
 
@@ -229,10 +249,10 @@ class VerifiedStore:
         entry = self._require(entry_id)
         now = _now()
         with self._lock, self._conn:
-            # One entry per question: an approval replaces any other entry for it.
+            # One entry per question and policy: an approval replaces any other entry for it.
             self._conn.execute(
-                "DELETE FROM verified_queries WHERE normalized_question = ? AND id != ?",
-                (normalize_question(entry.question), entry_id),
+                "DELETE FROM verified_queries WHERE normalized_question = ? AND policy IS ? AND id != ?",
+                (normalize_question(entry.question), entry.policy, entry_id),
             )
             self._conn.execute(
                 "UPDATE verified_queries SET status = ?, tables = ?, schema_fingerprint = ?, "
@@ -272,11 +292,13 @@ class VerifiedStore:
             return self._select("ORDER BY id", ())
         return self._select("WHERE status = ? ORDER BY id", (status,))
 
-    def exact(self, question: str) -> list[VerifiedQuery]:
-        """Approved entries whose question normalizes like ``question``, newest first."""
+    def exact(self, question: str, *, policy: str | None = None) -> list[VerifiedQuery]:
+        """Approved entries for ``question`` that answer callers under ``policy``: those scoped
+        to it first, then those for every caller, newest first."""
         return self._select(
-            "WHERE normalized_question = ? AND status = ? ORDER BY id DESC",
-            (normalize_question(question), APPROVED),
+            "WHERE normalized_question = ? AND status = ? AND (policy IS NULL OR policy IS ?) "
+            "ORDER BY policy IS NULL, id DESC",
+            (normalize_question(question), APPROVED, policy),
         )
 
     def similar(
@@ -285,15 +307,17 @@ class VerifiedStore:
         k: int = 3,
         *,
         min_similarity: float = DEFAULT_MIN_SIMILARITY,
+        policy: str | None = None,
     ) -> list[tuple[VerifiedQuery, float]]:
-        """The ``k`` approved entries closest to ``question``, best first, with their cosine scores.
+        """The ``k`` approved entries closest to ``question`` that answer callers under
+        ``policy``, best first, with their cosine scores.
 
         Stale entries are included: as examples they show how the question was
         answered even if a table has changed since.
         """
         if k <= 0:
             return []
-        approved = self.entries(APPROVED)
+        approved = [entry for entry in self.entries(APPROVED) if entry.policy in (None, policy)]
         if not approved:
             return []
         query = self.embedder.embed(question)
@@ -342,6 +366,7 @@ def _entry(row: sqlite3.Row) -> VerifiedQuery:
         approved_at=_parse_time(row["approved_at"]),
         created_at=_parse_time(row["created_at"]),
         source=row["source"],
+        policy=row["policy"],
     )
 
 

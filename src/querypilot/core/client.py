@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from collections.abc import Mapping
@@ -10,7 +12,7 @@ from typing import Any
 import sqlglot
 from sqlalchemy.engine import Engine
 
-from querypilot.access import AccessPolicy
+from querypilot.access import AccessPolicy, Identity, IdentityRegistry
 from querypilot.access.policy import MASK_STRENGTH
 from querypilot.adapters.toolkit import QueryPilotToolkit
 from querypilot.audit import (
@@ -100,18 +102,33 @@ class QueryPilot:
         verified: VerifiedStore | None = None,
         verified_examples: int = 0,
         metrics: Mapping[str, MetricDefinition] | None = None,
+        identities: IdentityRegistry | None = None,
+        identity: Identity | None = None,
     ) -> None:
         if verified_examples < 0:
             raise ValueError("verified_examples must be 0 or more.")
         self._generation_budget = GenerationBudget()
         self.connector = connector
+        # Introspection always uses the shared connection, not a caller's own.
+        self._schema_connector = connector
+        # The config before any caller's policy; ``as_user`` scopes copies from it.
+        self._base_config = config
+        # Who is asking (``as_user``) and the registry that maps callers to policies.
+        # With access_policies set, a client with no identity gets the deny policy.
+        self.identities = identities
+        self.identity = identity
+        if identities or identity is not None:
+            config = (identities or IdentityRegistry()).scoped_config(config, identity)
         self.config = config
         self.generator = generator or DemoSQLGenerator()
         self.validator = SQLValidator(config)
         self.audit_sink = audit_sink or InMemoryAuditSink()
-        self.audit_metadata = audit_metadata or AuditMetadata()
-        # Shared with with_audit_metadata() copies (sample values are cached per connector).
+        self.audit_metadata = _resolved_metadata(audit_metadata, identity, resolving=bool(identities))
+        # Shared with with_audit_metadata() and as_user() copies (sample values are cached per connector).
         self._schema_cache = _SchemaCache()
+        # Connections of callers with their own database_url, by URL; shared with copies.
+        self._caller_connectors: dict[str, BaseConnector] = {}
+        self._connect_kwargs: dict[str, Any] = {}
         # Approved question/SQL pairs: an exact match is answered without a model
         # call, and the ``verified_examples`` closest ones go into the prompt.
         self.verified = verified
@@ -147,6 +164,8 @@ class QueryPilot:
         verified: VerifiedStore | str | Path | None = None,
         verified_examples: int = 0,
         metrics: Mapping[str, MetricDefinition | dict[str, Any]] | None = None,
+        identities: IdentityRegistry | None = None,
+        identity: Identity | str | None = None,
     ) -> QueryPilot:
         """Connect to a SQLAlchemy URL or ``Engine``; the SQL dialect is inferred from it unless given.
 
@@ -165,6 +184,9 @@ class QueryPilot:
         ``result_checks`` turns the result-shape checks (``execution.shape``) on
         or off: a result with an all-NULL column, duplicate rows where the
         question asks for one per item, or join fan-out gets one review.
+
+        ``identities`` (an ``IdentityRegistry``) maps callers to access policies;
+        ``identity`` is who this client acts for (see ``as_user``).
         """
         resolved_dialect = normalize_dialect(dialect) if dialect else dialect_from_url(database_url)
         config = QueryPilotConfig(
@@ -191,7 +213,7 @@ class QueryPilot:
             schemas=schemas,
             engine_kwargs=engine_kwargs,
         )
-        return cls(
+        client = cls(
             connector=connector,
             config=config,
             generator=generator,
@@ -203,7 +225,10 @@ class QueryPilot:
                 name: MetricDefinition.model_validate(definition)
                 for name, definition in (metrics or {}).items()
             },
+            identities=identities,
         )
+        client._connect_kwargs = {"schemas": schemas, "engine_kwargs": engine_kwargs}
+        return client.as_user(identity) if identity is not None else client
 
     @classmethod
     def from_config(cls, path: str | Path | None = None, **overrides: Any) -> QueryPilot:
@@ -230,7 +255,7 @@ class QueryPilot:
             with cache.lock:
                 if cache.schema is None:
                     cache.schema = enrich_schema(
-                        self.connector.get_schema(), self.config
+                        self._schema_connector.get_schema(), self._base_config
                     )
                 schema = cache.schema
         return schema
@@ -328,7 +353,7 @@ class QueryPilot:
         visible = self.visible_schema()
         return [
             QueryExample(question=entry.question, sql=entry.sql)
-            for entry, _ in self.verified.similar(question, limit)
+            for entry, _ in self.verified.similar(question, limit, policy=self.config.policy_name)
             if entry.readable_in(visible)
         ]
 
@@ -339,7 +364,7 @@ class QueryPilot:
             return None
         schema = self.get_schema()
         visible = self.visible_schema()
-        for entry in self.verified.exact(question):
+        for entry in self.verified.exact(question, policy=self.config.policy_name):
             if not entry.is_stale(schema) and entry.readable_in(visible):
                 return entry
         return None
@@ -408,7 +433,7 @@ class QueryPilot:
             # The audit record keeps the full errors; the message leaves out hidden names.
             public = "; ".join(public_errors(validation.errors)) or details
             raise SQLValidationError(f"SQL validation failed: {public}")
-        result = execute(self.connector, validation.rewritten_sql)
+        result = self._run(validation)
         result.rows = self._apply_masking(result.rows, validation)
         result.access_policy = validation.access_policy
         record = self._write_audit_record(
@@ -794,14 +819,15 @@ class QueryPilot:
         """Rows in ``table`` (as the query wrote it) that this client may read, row filters
         applied; cached until ``refresh_schema``. None when it cannot be counted."""
         cache = self._schema_cache
-        key = table
+        # Row filters differ by caller: one caller's count never answers another's.
+        key = (self._policy_key(), table)
         if key in cache.row_counts:
             return cache.row_counts[key]
         count: int | None = None
         validation = self.validator.validate(f"SELECT COUNT(*) AS n FROM {table}", self.get_schema())
         if validation.valid and validation.rewritten_sql is not None:
             try:
-                rows = execute(self.connector, validation.rewritten_sql).rows
+                rows = self._run(validation).rows
             except Exception:  # noqa: BLE001 - an uncountable table is not checked
                 rows = []
             if rows:
@@ -880,10 +906,16 @@ class QueryPilot:
 
     def _execute_validated(self, validation: ValidationResult) -> QueryResult:
         assert validation.rewritten_sql is not None
-        result = execute(self.connector, validation.rewritten_sql)
+        result = self._run(validation)
         result.rows = self._apply_masking(result.rows, validation)
         result.access_policy = validation.access_policy
         return result
+
+    def _run(self, validation: ValidationResult) -> QueryResult:
+        """Run validated SQL with its bind parameters, as the caller's database role if any."""
+        assert validation.rewritten_sql is not None
+        role = self.identity.db_role if self.identity is not None else None
+        return execute(self.connector, validation.rewritten_sql, validation.parameters, role=role)
 
     def toolkit(self, **options: Any) -> QueryPilotToolkit:
         """All agent tools (list_tables, describe_table, run_sql, ...) bound to this client.
@@ -911,21 +943,78 @@ class QueryPilot:
         return self.audit_sink.recent(limit)
 
     def with_audit_metadata(self, metadata: AuditMetadata | None) -> QueryPilot:
+        """A copy that writes ``metadata`` on its audit records; it acts for the same caller,
+        whose name replaces any ``actor`` in ``metadata``."""
+        return self._copy(self.identity, metadata or AuditMetadata())
+
+    def as_user(self, identity: Identity | str | None) -> QueryPilot:
+        """A copy that acts for ``identity``: its access policy, attributes and database role.
+
+        A name is looked up in ``identities`` (an unregistered name is a caller
+        with no groups or attributes). With ``access_policies`` configured, a
+        caller no rule matches, and ``None``, get the deny policy. The caller's
+        name is the ``actor`` on every audit record. Caches (schema, sample
+        values) are shared with this client.
+        """
+        if isinstance(identity, str):
+            identity = self.identities.resolve(identity) if self.identities else Identity(name=identity)
+        metadata = self.audit_metadata.model_copy(update={"actor": None})
+        return self._copy(identity, metadata)
+
+    def _copy(self, identity: Identity | None, metadata: AuditMetadata) -> QueryPilot:
         scoped = QueryPilot(
-            connector=self.connector,
-            config=self.config,
+            connector=self._connector_for(identity),
+            config=self._base_config,
             generator=self.generator,
             audit_sink=self.audit_sink,
-            audit_metadata=metadata or AuditMetadata(),
+            audit_metadata=metadata,
             verified=self.verified,
             verified_examples=self.verified_examples,
             metrics=self.metrics,
+            identities=self.identities,
+            identity=identity,
         )
+        scoped._schema_connector = self._schema_connector
         scoped._schema_cache = self._schema_cache
         scoped._generation_budget = self._generation_budget
+        scoped._caller_connectors = self._caller_connectors
+        scoped._connect_kwargs = self._connect_kwargs
         return scoped
 
+    def _connector_for(self, identity: Identity | None) -> BaseConnector:
+        """The caller's own connection (``Identity.database_url``), else the shared one."""
+        url = identity.database_url if identity is not None else None
+        if not url:
+            return self._schema_connector
+        with self._schema_cache.lock:
+            connector = self._caller_connectors.get(url)
+            if connector is None:
+                connector = create_connector(
+                    url,
+                    self._base_config.dialect,
+                    timeout_seconds=self._base_config.timeout_seconds,
+                    schemas=self._connect_kwargs.get("schemas"),
+                    engine_kwargs=self._connect_kwargs.get("engine_kwargs"),
+                )
+                self._caller_connectors[url] = connector
+        return connector
+
+    def _policy_key(self) -> str:
+        """A fingerprint of everything that decides what this client may read."""
+        config = self.config
+        payload = {
+            "policy": config.access_policy.model_dump(),
+            "attributes": config.identity_attributes,
+            "allowed": config.allowed_tables,
+            "blocked": config.blocked_tables,
+            "deny": config.deny_all,
+            "role": self.identity.db_role if self.identity is not None else None,
+            "connector": id(self.connector),
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
     def _write_audit_record(self, operation: str, **kwargs) -> QueryAuditRecord:
+        kwargs.setdefault("policy", self.config.policy_name)
         record = QueryAuditRecord.create(
             operation=operation,
             metadata=self.audit_metadata,
@@ -957,6 +1046,20 @@ class QueryPilot:
         return masked_rows
 
 
+def _resolved_metadata(
+    metadata: AuditMetadata | None, identity: Identity | None, *, resolving: bool
+) -> AuditMetadata:
+    """Audit metadata whose actor is the resolved caller, never a name the request claimed.
+
+    With identities configured (``resolving``) an unidentified caller has no actor;
+    without them the request's own ``actor`` is kept, as before.
+    """
+    metadata = metadata or AuditMetadata()
+    if identity is None and not resolving:
+        return metadata
+    return metadata.model_copy(update={"actor": identity.name if identity is not None else None})
+
+
 def _mask_value(value: Any, mode: str) -> Any:
     if mode == "null":
         return None
@@ -981,7 +1084,7 @@ class _SchemaCache:
     def __init__(self) -> None:
         self.schema: DatabaseSchema | None = None
         # Table row counts for the fan-out check (execution.shape), keyed by the table as queried.
-        self.row_counts: dict[str, int | None] = {}
+        self.row_counts: dict[tuple[str, str], int | None] = {}
         self.lock = threading.Lock()
 
 

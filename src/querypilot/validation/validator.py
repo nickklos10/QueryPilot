@@ -233,6 +233,10 @@ class SQLValidator:
                 errors.append(f"Unknown table: {table_name}")
                 blocked_reason = blocked_reason or f"Unknown table: {table_name}"
                 continue
+            if self.config.deny_all:
+                errors.append(f"{NO_POLICY_ERROR} {table_name}")
+                blocked_reason = blocked_reason or f"{NO_POLICY_ERROR} {table_name}"
+                continue
             if schema.policy_keys(table) & _lower_set(self.config.blocked_tables or []):
                 errors.append(f"Blocked table referenced: {table_name}")
                 blocked_reason = blocked_reason or f"Blocked table referenced: {table_name}"
@@ -243,7 +247,9 @@ class SQLValidator:
                 blocked_reason = blocked_reason or f"Table is not in allowed_tables: {table_name}"
 
         table_policy_passed = not any(
-            error.startswith(("Unknown table:", "Blocked table referenced:", "Table is not in allowed_tables:"))
+            error.startswith(
+                ("Unknown table:", "Blocked table referenced:", "Table is not in allowed_tables:", NO_POLICY_ERROR)
+            )
             for error in errors
         )
         checks.append(
@@ -357,12 +363,13 @@ class SQLValidator:
             blocked_reason = blocked_reason or mask_error
             risk_level = _max_risk(risk_level, "high")
 
-        expression, row_filter_errors = _apply_row_filters(
+        expression, row_filter_errors, parameters = _apply_row_filters(
             expression,
             analysis,
             schema,
             self.config.access_policy.row_filters,
             self.config.dialect,
+            self.config.identity_attributes,
         )
         if row_filter_errors:
             blocked_reason = blocked_reason or row_filter_errors[0]
@@ -379,6 +386,8 @@ class SQLValidator:
         }
 
         rewritten_sql, limit_applied = _apply_limit(expression, self.config.max_rows, self.config.dialect)
+        if parameters:
+            rewritten_sql = bind_style(rewritten_sql)
         checks.append(
             PolicyCheck(
                 name="row_limit",
@@ -404,6 +413,7 @@ class SQLValidator:
             query_fingerprint=_fingerprint(rewritten_sql if not errors else stripped),
             access_policy=access_policy_summary,
             output_masks=output_masks if not errors else [],
+            parameters=parameters if not errors else {},
             warnings=warnings,
             errors=errors,
         )
@@ -1018,14 +1028,21 @@ def _apply_row_filters(
     schema: DatabaseSchema,
     row_filters: dict[str, str],
     dialect: str,
-) -> tuple[exp.Expression, list[str]]:
+    attributes: dict | None = None,
+) -> tuple[exp.Expression, list[str], dict]:
     """Replace every reference to a filtered table with a filtered derived table.
 
     Filtering the relation itself (rather than appending to the outer WHERE) applies
     the filter inside subqueries, CTEs, and set operations, cannot bind to a column
     of another table or a spoofed alias, and keeps outer-join semantics intact.
+
+    ``:user.<name>`` in a filter becomes the bind parameter ``:qp_user_<name>``,
+    whose value (the caller's attribute) is returned with the parameters; a
+    filter naming an attribute the caller lacks is an error, so the query is refused.
     """
     filters = {table.lower(): filter_sql for table, filter_sql in row_filters.items() if filter_sql}
+    attributes = attributes or {}
+    parameters: dict = {}
     errors: list[str] = []
     conditions: dict[str, exp.Expression | None] = {}
     for node, table in analysis.base_tables:
@@ -1042,16 +1059,50 @@ def _apply_row_filters(
             condition = None
             try:
                 for key in sorted(keys & filters.keys()):
-                    predicate = sqlglot.parse_one(filters[key], into=exp.Condition, read=dialect)
+                    predicate = _parse_filter(filters[key], dialect, attributes, parameters)
                     condition = exp.and_(condition, predicate) if condition is not None else predicate
-            except sqlglot.errors.SqlglotError as exc:
+            except (sqlglot.errors.SqlglotError, _MissingAttribute) as exc:
                 errors.append(f"Invalid row filter for {table_name}: {exc}")
                 condition = None
             conditions[table_name] = condition
         condition = conditions[table_name]
         if condition is not None:
             node.replace(_filtered_relation(node, condition))
-    return expression, errors
+    return expression, errors, parameters
+
+
+NO_POLICY_ERROR = "No access policy grants this caller the table:"
+# Bind parameters carrying identity attributes: :qp_user_<attribute>.
+PARAMETER_PREFIX = "qp_user_"
+_USER_REFERENCE = re.compile(r":user\.([A-Za-z_][A-Za-z0-9_]*)\b")
+_SENTINEL = re.compile(r"__qp_user_([A-Za-z_][A-Za-z0-9_]*)__")
+# How sqlglot writes a named placeholder in each dialect (:name, %(name)s, @name, $name).
+_RENDERED_PARAMETER = re.compile(rf"(?:%\(|[:@$])({PARAMETER_PREFIX}[A-Za-z0-9_]+)(?:\)s)?")
+
+
+class _MissingAttribute(ValueError):
+    pass
+
+
+def _parse_filter(filter_sql: str, dialect: str, attributes: dict, parameters: dict) -> exp.Expression:
+    """Parse a row filter, turning ``:user.<name>`` into a bind parameter for the caller's attribute."""
+    text = _USER_REFERENCE.sub(lambda match: f"__qp_user_{match.group(1)}__", filter_sql)
+    predicate = sqlglot.parse_one(text, into=exp.Condition, read=dialect)
+    for column in list(predicate.find_all(exp.Column)):
+        match = _SENTINEL.fullmatch(column.name) if not column.table else None
+        if match is None:
+            continue
+        name = match.group(1)
+        if name not in attributes:
+            raise _MissingAttribute(f"identity attribute {name!r} is not set for this caller")
+        parameters[f"{PARAMETER_PREFIX}{name}"] = attributes[name]
+        column.replace(exp.Placeholder(this=f"{PARAMETER_PREFIX}{name}"))
+    return predicate
+
+
+def bind_style(sql: str) -> str:
+    """Identity parameters as ``:name``, the bind style SQLAlchemy's ``text()`` reads, in every dialect."""
+    return _RENDERED_PARAMETER.sub(lambda match: f":{match.group(1)}", sql)
 
 
 def _filtered_relation(table: exp.Table, condition: exp.Expression) -> exp.Subquery:

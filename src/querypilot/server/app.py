@@ -118,25 +118,25 @@ def create_app(
     async def result_too_large(_request: Request, exc: ResultSizeLimitError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
-    api_access = [Depends(_require_token(api_token))] if api_token else []
+    as_caller = Depends(_caller_dependency(qp, api_token))
 
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/schema", dependencies=api_access)
-    def get_schema() -> dict[str, Any]:
+    @app.get("/schema")
+    def get_schema(caller_qp: QueryPilot = as_caller) -> dict[str, Any]:
         # The policy-visible schema: blocked tables and hidden columns are left out.
-        return qp.visible_schema().model_dump()
+        return caller_qp.visible_schema().model_dump()
 
-    @app.post("/search-schema", dependencies=api_access)
-    def search_schema(request: SchemaSearchRequest) -> list[dict[str, Any]]:
-        scoped_qp = qp.with_audit_metadata(request.metadata)
+    @app.post("/search-schema")
+    def search_schema(request: SchemaSearchRequest, caller_qp: QueryPilot = as_caller) -> list[dict[str, Any]]:
+        scoped_qp = caller_qp.with_audit_metadata(request.metadata)
         return [match.model_dump() for match in scoped_qp.search_schema(request.query)]
 
-    @app.post("/ask", dependencies=api_access)
-    def ask(request: QuestionRequest) -> dict[str, Any]:
-        scoped_qp = qp.with_audit_metadata(request.metadata)
+    @app.post("/ask")
+    def ask(request: QuestionRequest, caller_qp: QueryPilot = as_caller) -> dict[str, Any]:
+        scoped_qp = caller_qp.with_audit_metadata(request.metadata)
         try:
             answer = scoped_qp.ask(request.question)
         except (GenerationBusyError, InputSizeLimitError, ResultSizeLimitError):
@@ -165,9 +165,9 @@ def create_app(
             "data_is_untrusted": True,
         }
 
-    @app.post("/generate-sql", dependencies=api_access)
-    def generate_sql(request: QuestionRequest) -> dict[str, Any]:
-        scoped_qp = qp.with_audit_metadata(request.metadata)
+    @app.post("/generate-sql")
+    def generate_sql(request: QuestionRequest, caller_qp: QueryPilot = as_caller) -> dict[str, Any]:
+        scoped_qp = caller_qp.with_audit_metadata(request.metadata)
         try:
             generated = scoped_qp.generate_sql(request.question)
         except (GenerationBusyError, InputSizeLimitError):
@@ -186,15 +186,15 @@ def create_app(
             "errors": errors,
         }
 
-    @app.post("/validate-sql", dependencies=api_access)
-    def validate_sql(request: SQLRequest) -> dict[str, Any]:
-        scoped_qp = qp.with_audit_metadata(request.metadata)
+    @app.post("/validate-sql")
+    def validate_sql(request: SQLRequest, caller_qp: QueryPilot = as_caller) -> dict[str, Any]:
+        scoped_qp = caller_qp.with_audit_metadata(request.metadata)
         require_size(request.sql, MAX_SQL_BYTES, "SQL")
         return _public_validation(request.sql, scoped_qp.validate_sql(request.sql))
 
-    @app.post("/execute-sql", dependencies=api_access)
-    def execute_sql(request: SQLRequest) -> dict[str, Any]:
-        scoped_qp = qp.with_audit_metadata(request.metadata)
+    @app.post("/execute-sql")
+    def execute_sql(request: SQLRequest, caller_qp: QueryPilot = as_caller) -> dict[str, Any]:
+        scoped_qp = caller_qp.with_audit_metadata(request.metadata)
         require_size(request.sql, MAX_SQL_BYTES, "SQL")
         try:
             result = scoped_qp.execute_sql(request.sql)
@@ -285,6 +285,34 @@ def _public_validation(sql: str, validation: ValidationResult) -> dict[str, Any]
         "errors": errors,
         "note": note,
     }
+
+
+def _caller_dependency(qp: QueryPilot, api_token: str | None) -> Callable[..., QueryPilot]:
+    """Resolve the caller from the bearer token and return the client acting for them.
+
+    With ``identities`` in querypilot.yaml, a token of an identity runs the request
+    as that identity (its access policy, attributes, database role; its name is
+    the audit actor). The shared ``api_token``, or no token when none is
+    required, is an unidentified caller: with ``access_policies`` set, it gets the
+    deny policy. A token that matches nothing is refused.
+    """
+    registry = qp.identities
+    identity_tokens = bool(registry and any(settings.token for settings in registry.settings.values()))
+    shared = api_token.encode() if api_token else None
+
+    def resolve(credentials: _Credentials) -> QueryPilot:
+        presented = credentials.credentials if credentials is not None else None
+        identity = registry.by_token(presented) if registry is not None else None
+        if identity is not None:
+            return qp.as_user(identity)
+        shared_ok = (
+            shared is not None and presented is not None and compare_digest(presented.encode(), shared)
+        )
+        if not shared_ok and (shared is not None or identity_tokens):
+            raise HTTPException(401, "Valid bearer token required.", headers={"WWW-Authenticate": "Bearer"})
+        return qp.as_user(None) if registry is not None else qp
+
+    return resolve
 
 
 def _require_token(token: str) -> Callable[..., None]:

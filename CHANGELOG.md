@@ -8,6 +8,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Per-user identity.** `identities:` in querypilot.yaml names callers
+  (bearer token, groups, attributes, optional `db_role` and `database_url`)
+  and `access_policies:` maps users or groups to policies, applied on top of
+  `access_policy`. With `access_policies` set, a caller no rule matches, or
+  no identity at all, gets the deny policy. Row filters can reference
+  `:user.<attribute>`, bound as a database parameter, never formatted into
+  the SQL. The FastAPI server resolves the caller from the bearer token, the
+  MCP server from the bearer token over HTTP (`--user` over stdio), the
+  proxy from the Postgres user (an identity's token is its password), the
+  CLI from `--user` and the SDK from `qp.as_user(...)`. Audit records carry
+  the resolved `actor` (never a name the request claims) and the `policy`
+  that applied. `db_role` runs Postgres queries with `SET LOCAL ROLE` so
+  the database's row-level security applies too; `database_url` gives a
+  caller their own connection (e.g. a Snowflake or Databricks OAuth token).
+  Verified queries can be scoped to a policy (`verified add --policy`, or
+  the `--user`'s policy); audit imports keep the policy they ran under.
 - **Native Foundry support in `trace` and `hooks`.** Palantir MCP's Ontology
   SQL tool (`query_ontology_using_sql`), any Ontology MCP server's
   `ontology-sql` tool and `query_ontology_objects` are query tools by default;

@@ -52,6 +52,7 @@ def run_proxy(args: argparse.Namespace) -> int:
             max_connections=args.max_connections,
             handshake_timeout_seconds=args.handshake_timeout_seconds,
             idle_timeout_seconds=args.idle_timeout_seconds,
+            identities=project.identity_registry(),
         )
     except (ValueError, OSError) as exc:
         raise SystemExit(f"Could not start the proxy: {exc}") from exc

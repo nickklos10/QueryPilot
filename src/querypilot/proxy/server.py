@@ -60,6 +60,7 @@ from pygwire.messages import (
     Terminate,
 )
 
+from querypilot.access import Identity, IdentityRegistry
 from querypilot.access.policy import MASK_STRENGTH
 from querypilot.audit import (
     AuditMetadata,
@@ -75,10 +76,12 @@ from querypilot.core.limits import (
     require_size,
 )
 from querypilot.core.network import loopback_host
+from querypilot.core.types import DatabaseSchema
 from querypilot.proxy.statements import (
     SETTABLE,
     Statement,
     StatementPolicy,
+    setting_values,
     split_statements,
 )
 from querypilot.proxy.upstream import (
@@ -122,6 +125,7 @@ class QueryPilotProxy:
         max_connections: int = 64,
         handshake_timeout_seconds: float = 10,
         idle_timeout_seconds: float = 300,
+        identities: IdentityRegistry | None = None,
     ) -> None:
         host = loopback_host(host)
         if max_connections < 1:
@@ -139,20 +143,44 @@ class QueryPilotProxy:
         self._sessions: dict[tuple[int, bytes], _Session] = {}
         self._sessions_lock = threading.Lock()
 
+        # Postgres users map to identities (querypilot.yaml ``identities:`` and
+        # ``access_policies:``); each session runs under its user's policy.
+        self.identities = identities
         schema = _introspect(upstream_url, self.config)
         catalog_relations, current_schema = _catalog_info(self.conninfo, self.config.timeout_seconds)
-        self.policy = StatementPolicy(
-            self.config,
-            schema,
-            catalog_relations=catalog_relations,
-            data_schemas=set(self.config.schemas or [current_schema]),
-            allow_catalog=allow_catalog,
-        )
-        self.visible_schema = visible_schema(schema, self.config)
+        self._schema = schema
+        self._catalog_relations = catalog_relations
+        self._data_schemas = set(self.config.schemas or [current_schema])
+        self._allow_catalog = allow_catalog
+        self._policies: dict[str, tuple[StatementPolicy, DatabaseSchema]] = {}
+        self._policies_lock = threading.Lock()
+        self.policy, self.visible_schema = self.session_policy(self.config)
 
         self._server = _TCPServer((host, port), _Handler, max_connections)
         self._server.proxy = self
         self._thread: threading.Thread | None = None
+
+    def session_policy(self, config: QueryPilotConfig) -> tuple[StatementPolicy, DatabaseSchema]:
+        """The statement policy and visible schema for ``config``, built once per distinct config."""
+        key = config.model_dump_json()
+        with self._policies_lock:
+            cached = self._policies.get(key)
+            if cached is None:
+                policy = StatementPolicy(
+                    config,
+                    self._schema,
+                    catalog_relations=self._catalog_relations,
+                    data_schemas=self._data_schemas,
+                    allow_catalog=self._allow_catalog,
+                )
+                cached = (policy, visible_schema(self._schema, config))
+                self._policies[key] = cached
+        return cached
+
+    def config_for(self, identity: Identity | None) -> QueryPilotConfig:
+        if self.identities is None:
+            return self.config
+        return self.identities.scoped_config(self.config, identity)
 
     @property
     def address(self) -> tuple[str, int]:
@@ -273,6 +301,9 @@ class _Session:
     def __init__(self, proxy: QueryPilotProxy, sock: socket.socket, address) -> None:
         self.proxy = proxy
         self.policy = proxy.policy
+        self.visible = proxy.visible_schema
+        self.identity: Identity | None = None
+        self.policy_name: str | None = None
         self.sock = sock
         self.address = address
         self.decoder = FrontendMessageDecoder()
@@ -374,22 +405,33 @@ class _Session:
         user = params.get("user", "")
         self.metadata.actor = user or None
         self.metadata.app_name = params.get("application_name") or None
-        if self.proxy.password is not None:
+        registry = self.proxy.identities
+        # An identity with a token must present it as its password, so a client
+        # cannot take another user's policy by naming them.
+        expected = (registry.token_for(user) if registry is not None else None) or self.proxy.password
+        if expected is not None:
             self._send(AuthenticationCleartextPassword())
             self.decoder.phase = ConnectionPhase.AUTHENTICATING
             message = next(messages, None)
             password = message.password if isinstance(message, PasswordMessage) else None
             if isinstance(password, str):
                 password = password.encode()
-            if password is None or not hmac.compare_digest(password, self.proxy.password.encode()):
+            if password is None or not hmac.compare_digest(password, expected.encode()):
                 self._fatal("28P01", f'password authentication failed for user "{user}"')
                 return False
+        if registry is not None:
+            self.identity = registry.resolve(user)
+            config = self.proxy.config_for(self.identity)
+            self.policy_name = config.policy_name
+            self.policy, self.visible = self.proxy.session_policy(config)
 
         try:
             self.upstream = Upstream(self.proxy.conninfo, timeout_seconds=self.proxy.config.timeout_seconds)
         except UpstreamError as exc:
             logger.error("upstream connection failed: %s", exc)
             self._fatal("08006", "The QueryPilot proxy could not connect to the upstream database.")
+            return False
+        if self.identity is not None and not self._run_as(self.identity):
             return False
         for name, value in params.items():
             # Formatting settings drivers pass at startup (DateStyle, TimeZone, ...)
@@ -412,6 +454,20 @@ class _Session:
         )
         self.decoder.phase = ConnectionPhase.READY
         logger.info("client %s connected as %r", self.address, user)
+        return True
+
+    def _run_as(self, identity: Identity) -> bool:
+        """Set the session up for ``identity``: its database role and its attributes."""
+        try:
+            if identity.db_role:
+                # Clients cannot SET or RESET role through the proxy (not in SETTABLE).
+                self.upstream.execute(f'SET ROLE "{identity.db_role.replace(chr(34), chr(34) * 2)}"')
+            for name, value in setting_values(identity.attributes):
+                self.upstream.execute("SELECT set_config($1, $2, false)", [name.encode(), value.encode()])
+        except UpstreamError as exc:
+            logger.error("could not set up the session for %r: %s", identity.name, exc)
+            self._fatal("28000", f'The QueryPilot proxy could not run as "{identity.name}".')
+            return False
         return True
 
     def _reported_parameters(self) -> dict[str, str | None]:
@@ -778,7 +834,7 @@ class _Session:
 
     def _rejection(self, statement: Statement) -> _ClientError:
         message = statement.message or "Query rejected by policy."
-        hints = repair_hints([message], self.proxy.visible_schema, statement.sql) if statement.validation else []
+        hints = repair_hints([message], self.visible, statement.sql) if statement.validation else []
         return _ClientError(
             statement.sqlstate or "42501",
             f"QueryPilot blocked this query: {message}",
@@ -795,9 +851,9 @@ class _Session:
         # Database messages can echo stored values; redact them as the SDK does.
         sql = statement.sql if statement is not None else None
         fields = {key: exc.fields[key] for key in ("S", "V", "C") if key in exc.fields}
-        fields["M"] = redact_values(exc.fields.get("M", "upstream error"), self.proxy.visible_schema, sql)
+        fields["M"] = redact_values(exc.fields.get("M", "upstream error"), self.visible, sql)
         if exc.fields.get("H"):
-            fields["H"] = redact_values(exc.fields["H"], self.proxy.visible_schema, sql)
+            fields["H"] = redact_values(exc.fields["H"], self.visible, sql)
         self._send(ErrorResponse(fields=fields))
 
     def _audit(
@@ -822,6 +878,7 @@ class _Session:
             execution_time_ms=int((time.perf_counter() - started) * 1000) if started is not None else None,
             error="; ".join(statement.errors) if statement.errors else error,
             access_policy=validation.access_policy if validation is not None else {},
+            policy=self.policy_name,
         )
         self.proxy.write_audit(record)
 
