@@ -371,6 +371,8 @@ class QueryPilotToolkit:
         payload.update(self._rows_payload(answer.rows, budget_used=len(shown_sql or "")))
         payload["explanation"] = answer.explanation
         payload["warnings"] = [clean_error(warning) for warning in answer.validation.warnings]
+        if answer.tier is not None:
+            payload["tier"] = answer.tier
         _add_note(payload, row_note)
         return _with_note_last(payload)
 

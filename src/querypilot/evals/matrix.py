@@ -6,12 +6,16 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from querypilot.evals.factory import (
     GENERATOR_NAMES,
+    build_cascade,
     build_cost_tracker_factory,
     build_generator,
     build_qp_factory,
+    cost_tracker_factory_for,
+    generator_label,
 )
 from querypilot.evals.leaderboard import Leaderboard, build_leaderboard
 from querypilot.evals.suite import BenchmarkSuite
@@ -35,13 +39,38 @@ class GeneratorSpec:
 
     @property
     def label(self) -> str:
-        label = f"{self.provider}:{self.model}" if self.model else self.provider
-        options = [o for o in (self.effort, _thinking_option(self.thinking)) if o]
-        return f"{label}@{'+'.join(options)}" if options else label
+        return generator_label(self.provider, self.model, self.effort, self.thinking)
 
     @property
     def slug(self) -> str:
-        return re.sub(r"[^A-Za-z0-9._-]+", "_", self.label.replace(":", "__"))
+        return _slug(self.label)
+
+
+@dataclass(frozen=True)
+class CascadeSpec:
+    """Tiers joined by ``>``, cheapest first, e.g. ``anthropic:claude-haiku-5-5>anthropic:claude-sonnet-5-5``."""
+
+    tiers: tuple[GeneratorSpec, ...]
+    provider: str = "cascade"
+
+    @property
+    def model(self) -> str:
+        return " > ".join(tier.label for tier in self.tiers)
+
+    @property
+    def label(self) -> str:
+        return ">".join(tier.label for tier in self.tiers)
+
+    @property
+    def slug(self) -> str:
+        return "cascade__" + "_to_".join(tier.slug for tier in self.tiers)
+
+
+def _slug(label: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", label.replace(":", "__"))
+
+
+AnySpec = GeneratorSpec | CascadeSpec
 
 
 @dataclass
@@ -50,36 +79,28 @@ class MatrixResult:
     leaderboard: Leaderboard
 
 
-def parse_generator_specs(value: str) -> list[GeneratorSpec]:
+def parse_generator_specs(value: str) -> list[AnySpec]:
     """Parse ``provider[:model][@options],...``.
 
     Only the first colon splits, so local model tags such as
     ``openai-compatible:llama3.1:8b`` keep their own colon. Anthropic entries
     take ``@`` options joined by ``+``: an effort level (``low`` .. ``max``),
     ``nothink`` (thinking off) or ``think`` (adaptive thinking), e.g.
-    ``anthropic:claude-haiku-5-5@low+nothink``.
+    ``anthropic:claude-haiku-5-5@low+nothink``. Entries joined by ``>`` form a
+    cascade, cheapest first (``anthropic:claude-haiku-5-5>anthropic:claude-sonnet-5-5``).
     """
-    specs: list[GeneratorSpec] = []
+    specs: list[AnySpec] = []
     for raw in value.split(","):
         item = raw.strip()
         if not item:
             continue
-        head, _, options = item.partition("@")
-        provider, _, model = head.partition(":")
-        provider = provider.strip().lower()
-        if provider not in GENERATOR_NAMES:
-            raise MatrixError(
-                f"Unknown generator {provider!r} in {item!r}. "
-                f"Supported: {', '.join(GENERATOR_NAMES)}."
-            )
-        effort, thinking = _parse_options(item, options)
-        if (effort or thinking) and provider != "anthropic":
-            raise MatrixError(f"@options apply to anthropic generators only: {item!r}.")
-        specs.append(
-            GeneratorSpec(
-                provider=provider, model=model.strip() or None, effort=effort, thinking=thinking
-            )
-        )
+        if ">" in item:
+            parts = [part.strip() for part in item.split(">")]
+            if not all(parts):
+                raise MatrixError(f"A cascade needs two or more tiers joined by '>': {item!r}.")
+            specs.append(CascadeSpec(tuple(_parse_one(part) for part in parts)))
+            continue
+        specs.append(_parse_one(item))
     if not specs:
         raise MatrixError("--generators needs at least one provider[:model].")
     labels = [spec.label for spec in specs]
@@ -87,6 +108,23 @@ def parse_generator_specs(value: str) -> list[GeneratorSpec]:
     if duplicates:
         raise MatrixError(f"Duplicate generators: {', '.join(duplicates)}.")
     return specs
+
+
+def _parse_one(item: str) -> GeneratorSpec:
+    head, _, options = item.partition("@")
+    provider, _, model = head.partition(":")
+    provider = provider.strip().lower()
+    if provider not in GENERATOR_NAMES:
+        raise MatrixError(
+            f"Unknown generator {provider!r} in {item!r}. "
+            f"Supported: {', '.join(GENERATOR_NAMES)}."
+        )
+    effort, thinking = _parse_options(item, options)
+    if (effort or thinking) and provider != "anthropic":
+        raise MatrixError(f"@options apply to anthropic generators only: {item!r}.")
+    return GeneratorSpec(
+        provider=provider, model=model.strip() or None, effort=effort, thinking=thinking
+    )
 
 
 def _parse_options(item: str, options: str) -> tuple[str | None, str | None]:
@@ -105,13 +143,9 @@ def _parse_options(item: str, options: str) -> tuple[str | None, str | None]:
     return effort, thinking
 
 
-def _thinking_option(thinking: str | None) -> str | None:
-    return {value: key for key, value in _THINKING_OPTIONS.items()}.get(thinking or "")
-
-
 def run_matrix(
     suite: BenchmarkSuite,
-    specs: list[GeneratorSpec],
+    specs: list[AnySpec],
     *,
     database_url: str,
     dialect: str = "sqlite",
@@ -120,7 +154,7 @@ def run_matrix(
     max_rows: int = 100,
     timeout_seconds: int = 10,
     min_correctness: float | None = None,
-    on_report: Callable[[GeneratorSpec, SuiteReport], None] | None = None,
+    on_report: Callable[[AnySpec, SuiteReport], None] | None = None,
 ) -> MatrixResult:
     """Run every generator in ``specs`` over ``suite``, one after another.
 
@@ -128,16 +162,7 @@ def run_matrix(
     fails the whole matrix up front instead of after earlier generators have
     spent money.
     """
-    generators = [
-        build_generator(
-            spec.provider,
-            model=spec.model,
-            base_url=base_url,
-            effort=spec.effort,
-            thinking=spec.thinking,
-        )
-        for spec in specs
-    ]
+    generators = [build_spec_generator(spec, base_url) for spec in specs]
 
     reports: list[SuiteReport] = []
     for spec, generator in zip(specs, generators):
@@ -150,7 +175,11 @@ def run_matrix(
                 max_rows=max_rows,
                 timeout_seconds=timeout_seconds,
             ),
-            cost_tracker_factory=build_cost_tracker_factory(spec.provider),
+            cost_tracker_factory=(
+                cost_tracker_factory_for(generator)
+                if isinstance(spec, CascadeSpec)
+                else build_cost_tracker_factory(spec.provider)
+            ),
             max_workers=max_workers,
             generator_name=spec.provider,
             model_name=getattr(generator, "model", None) or spec.model,
@@ -168,7 +197,32 @@ def run_matrix(
     return MatrixResult(reports=reports, leaderboard=board)
 
 
-def write_matrix(result: MatrixResult, specs: list[GeneratorSpec], output_dir: str | Path) -> Path:
+def build_spec_generator(spec: AnySpec, base_url: str | None = None) -> Any:
+    """Build the generator a parsed ``--generators`` entry names."""
+    if isinstance(spec, CascadeSpec):
+        return build_cascade(
+            [
+                {
+                    "provider": tier.provider,
+                    "model": tier.model,
+                    "effort": tier.effort,
+                    "thinking": tier.thinking,
+                    "name": tier.label,
+                }
+                for tier in spec.tiers
+            ],
+            base_url=base_url,
+        )
+    return build_generator(
+        spec.provider,
+        model=spec.model,
+        base_url=base_url,
+        effort=spec.effort,
+        thinking=spec.thinking,
+    )
+
+
+def write_matrix(result: MatrixResult, specs: list[AnySpec], output_dir: str | Path) -> Path:
     """Write one SuiteReport JSON per generator plus ``leaderboard.{md,json}``."""
     from querypilot.evals.leaderboard import write_json as write_board_json
     from querypilot.evals.leaderboard import write_markdown

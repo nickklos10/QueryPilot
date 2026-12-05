@@ -18,12 +18,19 @@ from querypilot.core.types import (
     TableSchema,
     ValidationResult,
 )
-from querypilot.generation import AnthropicSQLGenerator, OpenAISQLGenerator
+from querypilot.generation import (
+    AnthropicSQLGenerator,
+    CascadeSQLGenerator,
+    CascadeTier,
+    OpenAISQLGenerator,
+)
 
 __all__ = [
     "AccessPolicy",
     "AnthropicSQLGenerator",
     "AuditMetadata",
+    "CascadeSQLGenerator",
+    "CascadeTier",
     "ColumnSchema",
     "DatabaseSchema",
     "GeneratedSQL",

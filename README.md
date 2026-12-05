@@ -246,7 +246,7 @@ querypilot eval import --format bird --dataset ~/data/bird/dev \
     --output suites/bird_hard --sample simple=100,moderate=80,challenging=40 --seed 20261021
 ```
 
-Imported cases are tagged with their difficulty, so the report's tag rollups show each bucket. `.github/workflows/bird-weekly.yml` runs this sample through Haiku 5.5 (default and thinking off) and Sonnet 5.5 (default and low effort) every Monday and posts the leaderboard to the run summary; it needs an `ANTHROPIC_API_KEY` repository secret.
+Imported cases are tagged with their difficulty, so the report's tag rollups show each bucket. `.github/workflows/bird-weekly.yml` runs this sample every Monday through Haiku 5.5 (with its default settings and with thinking off), Sonnet 5.5 (default and low effort) and the Haiku-to-Sonnet cascade, then posts the leaderboard to the run summary. It needs an `ANTHROPIC_API_KEY` repository secret.
 
 ## CI Gate
 
@@ -385,6 +385,33 @@ AnthropicSQLGenerator(model="claude-haiku-5-5", effort="low", thinking="off")
 ```
 
 `effort` is `low` to `max` and `None` keeps the model's default. `thinking` is `"default"` (send nothing), `"adaptive"` or `"off"`. `"off"` is sent the way each model accepts it: `between_tools` on Sonnet 5.5, `disabled` elsewhere. It is refused for models that can't turn thinking off (Opus 5.5, Fable): use a lower effort there. A response cut off at `max_tokens` or refused comes back as a generation error that says so, not as invalid JSON. The same settings work as `--effort` / `--thinking` on `ask`, `serve`, `mcp` and `eval run`, as `generator.effort` / `generator.thinking` in `querypilot.yaml`, and as `@` options on `eval matrix` entries (`anthropic:claude-sonnet-5-5@low`, `anthropic:claude-haiku-5-5@low+nothink`).
+
+### Model cascade
+
+A cascade sends each question to a cheap model first and calls the large one only when QueryPilot's own checks fail. Those checks are the validator, the database and the empty-result review, and they cost nothing:
+
+```yaml
+generator:
+  cascade:
+    - {provider: anthropic, model: claude-haiku-5-5, max_attempts: 2}
+    - {provider: anthropic, model: claude-sonnet-5-5, max_attempts: 2}
+  escalate_on: [no_sql, validation, execution, empty]   # the default: all four
+```
+
+Each tier has its own attempt budget; for a cascade, `max_attempts` replaces the client-wide `max_generation_attempts`. A question moves to the next tier when the current tier's last attempt ends in one of the `escalate_on` triggers:
+
+- `no_sql`: the model returned no SQL.
+- `validation`: the SQL still fails validation after repair.
+- `execution`: the database still rejects it after repair.
+- `empty`: the query returns no rows, even after the empty-result review.
+
+The next tier starts fresh from the question rather than repairing the cheap tier's SQL. If the cheap tier found a valid empty result and the large tier then fails, the empty result is returned.
+
+`QueryPilotAnswer.tier` names the tier that produced the answer, and `escalated` and `escalation_reason` say whether and why the question moved up. `ask` and `generate_sql` audit records carry the same fields, and the FastAPI `/ask` and MCP `ask_database` responses include the tier.
+
+You can also build a cascade in code with `CascadeSQLGenerator([CascadeTier(cheap, max_attempts=2), CascadeTier(large)])`.
+
+To measure a cascade against a single model, use `eval run --cascade anthropic:claude-haiku-5-5>anthropic:claude-sonnet-5-5`, or add the same `>` form as an `eval matrix` entry. The report shows the escalation rate, the escalations by trigger, and the cost and answer count for each tier.
 
 ### Local / open models
 

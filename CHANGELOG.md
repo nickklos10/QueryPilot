@@ -8,6 +8,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Model cascade.** `CascadeSQLGenerator` tries a cheap model first and
+  escalates to the next tier only when a tier's attempts end in no SQL, a
+  validation error, a database error or an empty result (`escalate_on`, all
+  four by default). Each tier has its own attempt budget (default 2). Configure
+  it with `generator.cascade` / `generator.escalate_on` in `querypilot.yaml`,
+  `eval run --cascade a>b` or a `a>b` entry in `eval matrix`.
+  `QueryPilotAnswer` and audit records gain `tier`, `escalated` and
+  `escalation_reason`; `SuiteReport` gains `escalation_rate`,
+  `answers_by_tier`, `escalation_reasons` and `cost_by_tier`, priced per tier.
+  `querypilot init` writes a commented example. The weekly BIRD run adds the
+  Haiku-to-Sonnet cascade.
 - **`querypilot eval matrix` and cost per correct answer.** `eval matrix --suite
   ... --generators provider[:model],...` runs several generators on one suite and
   writes one leaderboard (`--output-dir` adds a report JSON per generator and
@@ -207,6 +218,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The ask loop's wider-schema retry (after a "no SQL" answer on a pruned
+  schema) now runs at most once per question instead of repeating with the
+  same context.
 - Minimum `sqlglot` is now 25.20; earlier releases lack `exp.Alter` and
   already failed the test suite.
 
