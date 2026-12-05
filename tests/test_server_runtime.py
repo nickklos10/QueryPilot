@@ -152,9 +152,8 @@ def test_server_enforces_access_policy(demo_db_url: str) -> None:
 
     assert response.status_code == 200
     assert response.json()["valid"] is False
-    assert response.json()["blocked_reason"] == (
-        "Column is blocked by access policy: customers.revenue"
-    )
+    assert "restricted by the access policy" in response.json()["blocked_reason"]
+    assert "revenue" not in response.text
 
 
 def test_server_schema_endpoints_hide_what_the_policy_hides(demo_db_url: str) -> None:
@@ -173,3 +172,77 @@ def test_server_schema_endpoints_hide_what_the_policy_hides(demo_db_url: str) ->
     assert "revenue" not in [column["name"] for column in schema["tables"][0]["columns"]]
     assert all(match["table"] != "invoices" for match in search)
     assert "revenue" not in str(search)
+
+
+def test_public_sql_responses_keep_row_predicate_in_admin_audit(demo_db_url: str) -> None:
+    predicate = "customer_name = 'Acme Corp'"
+    app = create_app(
+        database_url=demo_db_url,
+        admin_token="test-admin",
+        access_policy=AccessPolicy(row_filters={"customers": predicate}),
+    )
+    client = TestClient(app)
+    sql = "SELECT id FROM customers"
+    validate = client.post("/validate-sql", json={"sql": sql})
+    executed = client.post("/execute-sql", json={"sql": sql})
+    answer = client.post("/ask", json={"question": "How many customers are there?"})
+
+    assert validate.json()["rewritten_sql"] == sql
+    assert executed.json()["sql"] == sql
+    assert executed.json()["rows"] == [{"id": 1}]
+    assert answer.status_code == 200
+    for response in (validate, executed, answer):
+        assert response.status_code == 200
+        assert predicate not in response.text
+        assert "access_policy" not in response.text
+        assert "policy_checks" not in response.text
+    admin = client.get("/audit/recent", headers={"Authorization": "Bearer test-admin"})
+    assert any(predicate in (entry.get("rewritten_sql") or "") for entry in admin.json())
+
+
+def test_generate_sql_only_returns_a_validated_candidate(demo_db_url: str) -> None:
+    from querypilot import QueryPilot
+    from querypilot.core.types import GeneratedSQL
+
+    class ReportGenerator:
+        def generate(self, question, schema, max_rows):
+            return GeneratedSQL(question=question, sql="SELECT revenue FROM customers")
+
+    qp = QueryPilot.connect(
+        demo_db_url,
+        generator=ReportGenerator(),
+        access_policy=AccessPolicy(blocked_columns={"customers": ["revenue"]}),
+    )
+    response = TestClient(create_app(qp)).post("/generate-sql", json={"question": "Customer report"})
+
+    assert response.status_code == 200
+    assert response.json()["sql"] is None
+    assert "revenue" not in response.text
+
+
+def test_rest_request_and_response_size_limits(demo_db_url: str, monkeypatch) -> None:
+    from querypilot.connectors import sqlite
+    from querypilot.server.app import _RequestBodyLimit
+
+    monkeypatch.setattr(_RequestBodyLimit, "max_bytes", 128)
+    monkeypatch.setattr(sqlite, "MAX_RESULT_BYTES", 128)
+    client = TestClient(create_app(database_url=demo_db_url))
+
+    assert client.post("/validate-sql", json={"sql": "SELECT id FROM customers"}).status_code == 200
+    rejected = client.post("/ask", json={"question": "Customer names " * 12})
+    assert rejected.status_code == 413
+    assert "Customer names" not in rejected.text
+    rejected = client.post("/execute-sql", json={"sql": "SELECT customer_name FROM customers"})
+    assert rejected.status_code == 422
+    assert "result is too large" in rejected.json()["detail"]
+
+
+def test_model_request_budget_is_shared_by_http_requests(demo_db_url: str, monkeypatch) -> None:
+    from querypilot.core import limits
+
+    monkeypatch.setattr(limits, "_MAX_GENERATIONS_PER_MINUTE", 1)
+    client = TestClient(create_app(database_url=demo_db_url))
+    request = {"question": "How many customers are there?"}
+
+    assert client.post("/generate-sql", json=request).status_code == 200
+    assert client.post("/generate-sql", json=request).status_code == 429

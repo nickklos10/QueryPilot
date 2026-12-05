@@ -423,9 +423,10 @@ def test_prompt_renders_keys_comments_samples_and_hints() -> None:
             TableSchema(
                 name="customers",
                 comment="Companies that buy from us",
+                comment_is_trusted=True,
                 columns=[
                     ColumnSchema(name="id", type="INTEGER", primary_key=True),
-                    ColumnSchema(name="segment", type="TEXT", comment="Sales tier", sample_values=["SMB", "O'Neil"]),
+                    ColumnSchema(name="segment", type="TEXT", comment="Sales tier", comment_is_trusted=True, sample_values=["SMB", "O'Neil"]),
                 ],
             ),
             TableSchema(
@@ -504,3 +505,35 @@ def test_small_enums_list_every_value_including_rare_ones(tmp_path: Path) -> Non
     assert set(column.sample_values) == {"normal", "low", "high", "urgent"}
     prompt = build_sql_generation_prompt("urgent tickets", qp.schema_for_prompt("urgent tickets"), 10)
     assert "one of 'normal', 'low', 'high', 'urgent'" in prompt.user_prompt
+
+
+def test_model_prompt_uses_configured_descriptions_only(tmp_path: Path) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("duckdb_engine")
+    path = tmp_path / "catalog.duckdb"
+    with duckdb.connect(str(path)) as conn:
+        conn.execute("CREATE TABLE inventory (id INTEGER, item VARCHAR)")
+        conn.execute("COMMENT ON TABLE inventory IS 'Raw catalog note'")
+        conn.execute("COMMENT ON COLUMN inventory.item IS 'Raw item note'")
+
+    qp = QueryPilot.connect(
+        f"duckdb:///{path}", descriptions={"inventory.item": "Operator-approved item label"}
+    )
+
+    assert qp.get_schema().get_table("inventory").comment == "Raw catalog note"
+    prompt = build_sql_generation_prompt("List inventory", qp.schema_for_prompt("List inventory"), 10)
+    assert "Operator-approved item label" in prompt.user_prompt
+    assert "Raw catalog note" not in prompt.user_prompt
+    assert "Raw item note" not in prompt.user_prompt
+    assert "embedded in them" in prompt.instructions
+
+
+def test_model_prompt_byte_budget_is_enforced(monkeypatch) -> None:
+    from querypilot.core.limits import InputSizeLimitError
+    from querypilot.generation import prompt_builder
+
+    monkeypatch.setattr(prompt_builder, "MAX_PROMPT_BYTES", 100)
+    schema = DatabaseSchema(dialect="sqlite", hints=["An operator-authored description." * 4])
+
+    with pytest.raises(InputSizeLimitError, match="SQL generation prompt exceeds"):
+        prompt_builder.build_sql_generation_prompt("List inventory", schema, 10)

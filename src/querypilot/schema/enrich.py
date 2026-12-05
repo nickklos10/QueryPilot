@@ -7,25 +7,29 @@ added here: they are fetched lazily per table for the prompt (see
 """
 from __future__ import annotations
 
-from querypilot.connectors.base import BaseConnector
 from querypilot.core.config import QueryPilotConfig
 from querypilot.core.types import DatabaseSchema
 
 
 def enrich_schema(
     schema: DatabaseSchema,
-    connector: BaseConnector,
     config: QueryPilotConfig,
 ) -> DatabaseSchema:
     descriptions = {key.lower(): value for key, value in config.descriptions.items()}
     if not descriptions:
         return schema
     for table in schema.tables:
-        table_key = table.name.lower()
-        if table_key in descriptions:
-            table.comment = descriptions[table_key]
+        keys = [table.qualified_name.lower()]
+        if schema.get_table(table.name) is not None:
+            keys.append(table.name.lower())
+        description = next((descriptions[key] for key in keys if key in descriptions), None)
+        if description is not None:
+            table.comment = description
+            table.comment_is_trusted = True
         for column in table.columns:
-            key = f"{table_key}.{column.name.lower()}"
-            if key in descriptions:
-                column.comment = descriptions[key]
+            names = [f"{key}.{column.name.lower()}" for key in keys]
+            description = next((descriptions[name] for name in names if name in descriptions), None)
+            if description is not None:
+                column.comment = description
+                column.comment_is_trusted = True
     return schema

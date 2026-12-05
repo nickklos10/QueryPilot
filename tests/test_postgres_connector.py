@@ -14,8 +14,14 @@ class _FakeResult:
     def keys(self) -> tuple[str, ...]:
         return self.column_keys
 
-    def fetchall(self) -> tuple[tuple[int, ...], ...]:
-        return self.rows
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.close()
+
+    def __iter__(self):
+        return iter(self.rows)
 
 
 class _FakeConnection:
@@ -27,6 +33,10 @@ class _FakeConnection:
 
     def __exit__(self, *_args) -> None:
         return None
+
+    def execution_options(self, *, yield_per: int):
+        assert yield_per == 1
+        return self
 
     def execute(self, statement):
         sql = str(statement)

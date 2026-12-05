@@ -10,6 +10,7 @@ from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
 
 from querypilot.access.policy import MASK_STRENGTH, AccessPolicy
 from querypilot.core.config import QueryPilotConfig
+from querypilot.core.limits import MAX_SQL_BYTES, InputSizeLimitError, require_size
 from querypilot.core.types import (
     DatabaseSchema,
     PolicyCheck,
@@ -28,6 +29,12 @@ class SQLValidator:
         self.config = config
 
     def validate(self, sql: str, schema: DatabaseSchema) -> ValidationResult:
+        try:
+            require_size(sql, MAX_SQL_BYTES, "SQL")
+        except InputSizeLimitError as exc:
+            return ValidationResult(
+                valid=False, readonly=False, risk_level="high", blocked_reason=str(exc), errors=[str(exc)]
+            )
         errors: list[str] = []
         warnings: list[str] = []
         checks: list[PolicyCheck] = []
@@ -38,7 +45,7 @@ class SQLValidator:
 
         try:
             statements = sqlglot.parse(stripped, read=self.config.dialect)
-        except sqlglot.errors.SqlglotError as exc:
+        except (sqlglot.errors.SqlglotError, RecursionError) as exc:
             blocked_reason = f"SQL parse error: {exc}"
             checks.append(
                 PolicyCheck(

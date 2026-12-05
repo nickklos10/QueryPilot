@@ -242,7 +242,23 @@ def test_sqlite_engine_connector_blocks_writes(sqlite_keys_url: str) -> None:
 # --- Session guards on engines we cannot run here -----------------------------
 
 
+class _RecordingResult:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        return None
+
+    def __iter__(self):
+        return iter(())
+
+    def keys(self):
+        return []
+
+
 class _RecordingConnection:
+    dialect = type("Dialect", (), {"supports_server_side_cursors": False})()
+
     def __init__(self, executed: list[str]) -> None:
         self.executed = executed
         self.connection = type("Fairy", (), {"dbapi_connection": object()})()
@@ -262,7 +278,7 @@ class _RecordingConnection:
 
     def execute(self, statement):
         self.executed.append(str(statement))
-        return type("Result", (), {"keys": lambda _self: [], "fetchall": lambda _self: []})()
+        return _RecordingResult()
 
 
 def _recording_connector(backend: str, executed: list[str]) -> SQLAlchemyConnector:
@@ -298,7 +314,7 @@ def test_mariadb_behind_a_mysql_url_gets_its_own_timeout_statement() -> None:
     connector = _recording_connector("mysql", executed)
 
     class MariaDBConnection(_RecordingConnection):
-        dialect = type("Dialect", (), {"is_mariadb": True})()
+        dialect = type("Dialect", (), {"is_mariadb": True, "supports_server_side_cursors": False})()
 
     connector.engine = type("Engine", (), {"connect": lambda _self: MariaDBConnection(executed)})()
     connector.execute_readonly("SELECT 1")

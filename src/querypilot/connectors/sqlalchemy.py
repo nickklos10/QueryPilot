@@ -11,6 +11,7 @@ from sqlalchemy.engine import URL, Connection, Engine, make_url
 from sqlalchemy.exc import NoSuchModuleError
 
 from querypilot.connectors.base import BaseConnector
+from querypilot.core.limits import MAX_RESULT_BYTES
 from querypilot.core.types import DatabaseSchema
 
 # URL backend -> the querypilot extra that installs its driver.
@@ -81,8 +82,11 @@ class SQLAlchemyConnector(BaseConnector):
                 for statement in self._session_statements(conn):
                     conn.execute(text(statement))
                 with self._timeout(conn):
-                    result = conn.execute(text(sql))
-                    rows = self.rows_to_dicts(list(result.keys()), result.fetchall())
+                    statement = text(sql)
+                    if conn.dialect.supports_server_side_cursors:
+                        statement = statement.execution_options(yield_per=1)
+                    with conn.execute(statement) as result:
+                        rows = self.rows_to_dicts(list(result.keys()), result, max_bytes=MAX_RESULT_BYTES)
             finally:
                 try:
                     transaction.rollback()

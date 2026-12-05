@@ -42,7 +42,7 @@ The proxy sits in front of databases that agents can reach with prompt-injected 
 - Read-only is enforced three times: by the classifier, by the explicit `READ ONLY` transaction, and by the session default. A bypass would have to defeat all three.
 - Startup parameters such as `options=-c …` are ignored, and only allowlisted formatting settings are applied. The client never chooses the upstream user, database or credentials. The proxy owns them, so an agent never holds the real database password.
 - The proxy binds to loopback. Route remote clients through an authenticated, encrypted tunnel.
-- The default limits are 64 simultaneous connections, 10 seconds for the client handshake, and 300 seconds of socket inactivity after authentication. Set `--max-connections`, `--handshake-timeout-seconds`, or `--idle-timeout-seconds` to tune them.
+- The default limits are 64 simultaneous connections, 10 seconds for the client handshake, and 300 seconds of socket inactivity after authentication. Set `--max-connections`, `--handshake-timeout-seconds`, or `--idle-timeout-seconds` to tune them. Each session can retain up to 64 prepared statements, 16 portals, and 2 MiB of results across portals. SQL input is capped at 64 KiB.
 
 ## Protocol coverage
 

@@ -25,6 +25,12 @@ from querypilot.connectors.registry import (
     normalize_dialect,
 )
 from querypilot.core.config import QueryPilotConfig, SafetyPolicy
+from querypilot.core.limits import (
+    MAX_QUESTION_BYTES,
+    GenerationBudget,
+    ResultSizeLimitError,
+    require_size,
+)
 from querypilot.core.types import (
     DatabaseSchema,
     GeneratedSQL,
@@ -53,6 +59,10 @@ from querypilot.validation.validator import SQLValidator
 # How much larger the schema context gets when the model cannot answer from a pruned one.
 _EXPANDED_BUDGET_FACTOR = 4
 
+class SQLValidationError(ValueError):
+    """An execution request rejected by the SQL validator."""
+
+
 class QueryPilot:
     def __init__(
         self,
@@ -62,6 +72,7 @@ class QueryPilot:
         audit_sink: AuditSink | None = None,
         audit_metadata: AuditMetadata | None = None,
     ) -> None:
+        self._generation_budget = GenerationBudget()
         self.connector = connector
         self.config = config
         self.generator = generator or DemoSQLGenerator()
@@ -157,7 +168,7 @@ class QueryPilot:
             with cache.lock:
                 if cache.schema is None:
                     cache.schema = enrich_schema(
-                        self.connector.get_schema(), self.connector, self.config
+                        self.connector.get_schema(), self.config
                     )
                 schema = cache.schema
         return schema
@@ -195,8 +206,15 @@ class QueryPilot:
         question only when it exceeds ``schema_token_budget`` (keeping
         foreign-key bridge tables), with sample values and ``config.hints``.
         """
+        visible = self.visible_schema()
+        for table in visible.tables:
+            if not table.comment_is_trusted:
+                table.comment = None
+            for column in table.columns:
+                if not column.comment_is_trusted:
+                    column.comment = None
         pruned = prune_schema(
-            self.visible_schema(),
+            visible,
             question,
             self.config.schema_token_budget if token_budget is None else token_budget,
             sample_values=self.config.sample_values,
@@ -216,6 +234,7 @@ class QueryPilot:
 
     def search_schema(self, query: str) -> list[SchemaMatch]:
         """Tables (and their matching columns) relevant to ``query``, within the visible schema."""
+        require_size(query, MAX_QUESTION_BYTES, "Schema search")
         matches = search_schema_impl(self.visible_schema(), query)
         self._write_audit_record(
             operation="schema_search",
@@ -227,8 +246,10 @@ class QueryPilot:
 
     def generate_sql(self, question: str, schema: DatabaseSchema | None = None) -> GeneratedSQL:
         """Generate SQL for ``question`` from the prompt schema (see ``schema_for_prompt``)."""
+        require_size(question, MAX_QUESTION_BYTES, "Question")
         context = schema if schema is not None else self.schema_for_prompt(question)
-        generated = self.generator.generate(question, context, self.config.max_rows)
+        with self._generation_budget.reserve():
+            generated = self.generator.generate(question, context, self.config.max_rows)
         self._write_audit_record(
             operation="generate_sql",
             question=question,
@@ -268,7 +289,7 @@ class QueryPilot:
             )
             # The audit record keeps the full errors; the message leaves out hidden names.
             public = "; ".join(public_errors(validation.errors)) or details
-            raise ValueError(f"SQL validation failed: {public}")
+            raise SQLValidationError(f"SQL validation failed: {public}")
         result = execute(self.connector, validation.rewritten_sql)
         result.rows = self._apply_masking(result.rows, validation)
         result.access_policy = validation.access_policy
@@ -344,12 +365,13 @@ class QueryPilot:
     def _generate_and_run(self, question: str) -> _GenerationRun:
         """The generate -> validate -> execute -> repair loop shared by ``ask`` and evals.
 
-        Never raises for generation, validation or database errors; the
-        outcome (and per-stage timings) is reported on the returned run.
+        Validation and recoverable database errors are reported on the run
+        along with the outcome and per-stage timings.
         """
         run = _GenerationRun()
         max_attempts = self.config.max_generation_attempts
         can_repair = callable(getattr(self.generator, "repair", None))
+        require_size(question, MAX_QUESTION_BYTES, "Question")
         context = self.schema_for_prompt(question)
         hint_schema = self.visible_schema()
 
@@ -406,6 +428,8 @@ class QueryPilot:
                 started = time.perf_counter()
                 try:
                     result = self._execute_validated(validation)
+                except ResultSizeLimitError:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - database errors become feedback
                     run.execute_ms += _elapsed_ms(started)
                     # The model's own SQL, not the rewritten one: redaction keeps its
@@ -432,13 +456,14 @@ class QueryPilot:
                 break
 
             started = time.perf_counter()
-            generated = self.generator.repair(  # type: ignore[attr-defined]
-                question,
-                context,
-                self.config.max_rows,
-                sql,
-                _repair_validation(validation, feedback),
-            )
+            with self._generation_budget.reserve():
+                generated = self.generator.repair(  # type: ignore[attr-defined]
+                    question,
+                    context,
+                    self.config.max_rows,
+                    sql,
+                    _repair_validation(validation, feedback),
+                )
             run.repair_ms += _elapsed_ms(started)
             run.repair_attempts += 1
             attempts += 1
@@ -496,6 +521,7 @@ class QueryPilot:
             audit_metadata=metadata or AuditMetadata(),
         )
         scoped._schema_cache = self._schema_cache
+        scoped._generation_budget = self._generation_budget
         return scoped
 
     def _write_audit_record(self, operation: str, **kwargs) -> QueryAuditRecord:
@@ -512,8 +538,8 @@ class QueryPilot:
         if not rows or not any(masks):
             return rows
 
-        # Masks follow column lineage by position, so aliases and expressions
-        # over a masked column are masked too. If the row shape does not match
+        # Masks follow column lineage by position through aliases and derived
+        # tables. If the row shape does not match
         # the analyzed projection, mask every value rather than guess.
         strongest = min((mode for mode in masks if mode), key=MASK_STRENGTH.__getitem__)
         masked_rows = []

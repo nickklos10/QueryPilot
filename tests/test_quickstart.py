@@ -80,7 +80,7 @@ def test_init_writes_config_with_tables(demo_url: str, tmp_path: Path, capsys) -
     assert config.database_url == demo_url
     # Blank description placeholders are dropped on load.
     assert config.descriptions == {}
-    assert "  customers: \"\"" in target.read_text()
+    assert '  "customers": ""' in target.read_text()
 
 
 def test_init_refuses_to_overwrite(tmp_path: Path) -> None:
@@ -236,3 +236,36 @@ def test_querypilot_config_env_is_honoured_from_another_directory(
     monkeypatch.setenv("QUERYPILOT_CONFIG", str(tmp_path / "missing.yaml"))
     with pytest.raises(SystemExit, match="Config file not found"):
         main(["sql", "SELECT 1"])
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://reporter:sample-password@db.invalid/analytics",
+        "postgresql://reporter@db.invalid/analytics?access_token=sample-token",
+    ],
+)
+def test_generated_configs_reference_credentials_without_printing_them(
+    url: str, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from querypilot import QueryPilot
+
+    def unavailable(*args, **kwargs):
+        raise ValueError(f"Database unavailable at {url}")
+
+    monkeypatch.setattr(QueryPilot, "connect", unavailable)
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "querypilot.yaml"
+    assert main(["init", "--db", url, "--path", str(target)]) == 0
+    assert "${QUERYPILOT_DATABASE_URL}" in target.read_text()
+    assert url not in target.read_text()
+    output = capsys.readouterr()
+    assert url not in output.out + output.err
+
+    assert main(["mcp-config", "vscode", "--db", url, "--config", str(target)]) == 0
+    output = capsys.readouterr()
+    env = json.loads(output.out)["servers"]["querypilot"]["env"]
+    assert "QUERYPILOT_DATABASE_URL" not in env
+    assert env["QUERYPILOT_CONFIG"] == str(target)
+    assert "MCP host environment" in output.err
+    assert url not in output.out + output.err

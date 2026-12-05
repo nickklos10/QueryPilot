@@ -4,35 +4,50 @@ from collections.abc import Callable
 from hmac import compare_digest
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.engine import make_url
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from querypilot import QueryPilot
 from querypilot.access import AccessPolicy
+from querypilot.adapters.toolkit import public_sql
 from querypilot.audit import AuditMetadata, InMemoryAuditSink
 from querypilot.connectors.sqlite import sqlite_database_path
+from querypilot.core.client import SQLValidationError
 from querypilot.core.config import SafetyPolicy
+from querypilot.core.limits import (
+    MAX_QUESTION_BYTES,
+    MAX_SQL_BYTES,
+    GenerationBusyError,
+    InputSizeLimitError,
+    ResultSizeLimitError,
+    require_size,
+)
+from querypilot.core.types import ValidationResult
 from querypilot.evals.pipeline import run_case
 from querypilot.evals.suite import BenchmarkCase, BenchmarkSuite
+from querypilot.validation.feedback import clean_error, public_errors
 
 _bearer = HTTPBearer(auto_error=False)
 _Credentials = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
 
 
 class QuestionRequest(BaseModel):
-    question: str
+    question: str = Field(max_length=MAX_QUESTION_BYTES)
     metadata: AuditMetadata | None = None
 
 
 class SQLRequest(BaseModel):
-    sql: str
+    sql: str = Field(max_length=MAX_SQL_BYTES)
     metadata: AuditMetadata | None = None
 
 
 class SchemaSearchRequest(BaseModel):
-    query: str
+    query: str = Field(max_length=MAX_QUESTION_BYTES)
     metadata: AuditMetadata | None = None
 
 
@@ -79,7 +94,30 @@ def create_app(
         description="Safe SQL tool layer for AI agents.",
         version=_package_version(),
     )
+    app.add_middleware(_RequestBodyLimit)
     app.state.querypilot = qp
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": [
+                {key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()
+            ]},
+        )
+
+    @app.exception_handler(InputSizeLimitError)
+    async def input_too_large(_request: Request, exc: InputSizeLimitError) -> JSONResponse:
+        return JSONResponse(status_code=413, content={"detail": str(exc)})
+
+    @app.exception_handler(GenerationBusyError)
+    async def generation_busy(_request: Request, exc: GenerationBusyError) -> JSONResponse:
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
+
+    @app.exception_handler(ResultSizeLimitError)
+    async def result_too_large(_request: Request, exc: ResultSizeLimitError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
     api_access = [Depends(_require_token(api_token))] if api_token else []
 
     @app.get("/health")
@@ -100,27 +138,77 @@ def create_app(
     def ask(request: QuestionRequest) -> dict[str, Any]:
         scoped_qp = qp.with_audit_metadata(request.metadata)
         try:
-            return scoped_qp.ask(request.question).model_dump()
+            answer = scoped_qp.ask(request.question)
+        except (GenerationBusyError, InputSizeLimitError, ResultSizeLimitError):
+            raise
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail="Could not answer the database question.") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Could not answer the database question.") from exc
+        generated_sql = answer.generated_sql or answer.sql
+        sql, note = public_sql(generated_sql, answer.sql, answer.access_policy)
+        return {
+            "audit_id": answer.audit_id,
+            "question": answer.question,
+            "sql": sql,
+            "generated_sql": answer.generated_sql,
+            "rows": answer.rows,
+            "explanation": answer.explanation,
+            "validation": _public_validation(generated_sql, answer.validation),
+            "execution_time_ms": answer.execution_time_ms,
+            "note": note,
+            "data_is_untrusted": True,
+        }
 
     @app.post("/generate-sql", dependencies=api_access)
     def generate_sql(request: QuestionRequest) -> dict[str, Any]:
         scoped_qp = qp.with_audit_metadata(request.metadata)
-        return scoped_qp.generate_sql(request.question).model_dump()
+        try:
+            generated = scoped_qp.generate_sql(request.question)
+        except (GenerationBusyError, InputSizeLimitError):
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Could not generate SQL.") from exc
+        if generated.sql is None:
+            errors = ["Could not generate SQL."]
+        else:
+            validation = scoped_qp.validator.validate(generated.sql, scoped_qp.get_schema())
+            errors = public_errors(validation.errors) if not validation.valid else []
+        return {
+            "question": request.question,
+            "sql": generated.sql if not errors else None,
+            "explanation": generated.explanation if not errors else None,
+            "errors": errors,
+        }
 
     @app.post("/validate-sql", dependencies=api_access)
     def validate_sql(request: SQLRequest) -> dict[str, Any]:
         scoped_qp = qp.with_audit_metadata(request.metadata)
-        return scoped_qp.validate_sql(request.sql).model_dump()
+        require_size(request.sql, MAX_SQL_BYTES, "SQL")
+        return _public_validation(request.sql, scoped_qp.validate_sql(request.sql))
 
     @app.post("/execute-sql", dependencies=api_access)
     def execute_sql(request: SQLRequest) -> dict[str, Any]:
         scoped_qp = qp.with_audit_metadata(request.metadata)
+        require_size(request.sql, MAX_SQL_BYTES, "SQL")
         try:
-            return scoped_qp.execute_sql(request.sql).model_dump()
-        except ValueError as exc:
+            result = scoped_qp.execute_sql(request.sql)
+        except SQLValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ResultSizeLimitError:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="SQL execution failed.") from exc
+        sql, note = public_sql(request.sql, result.sql, result.access_policy)
+        return {
+            "audit_id": result.audit_id,
+            "sql": sql,
+            "rows": result.rows,
+            "row_count": result.row_count,
+            "execution_time_ms": result.execution_time_ms,
+            "note": note,
+            "data_is_untrusted": True,
+        }
 
     if admin_token:
         admin_access = [Depends(_require_token(admin_token))]
@@ -149,6 +237,49 @@ def create_app(
                 }
 
     return app
+
+
+class _RequestBodyLimit:
+    # Allow JSON escaping and ordinary audit metadata in addition to the SQL.
+    max_bytes = 512 * 1024
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        size = 0
+
+        async def bounded_receive() -> Message:
+            nonlocal size
+            message = await receive()
+            size += len(message.get("body", b""))
+            if size > self.max_bytes:
+                raise HTTPException(status_code=413, detail="Request body is too large.")
+            return message
+
+        await self.app(scope, bounded_receive, send)
+
+
+def _public_validation(sql: str, validation: ValidationResult) -> dict[str, Any]:
+    shown_sql, note = public_sql(sql, validation.rewritten_sql, validation.access_policy)
+    errors = public_errors(validation.errors)
+    return {
+        "audit_id": validation.audit_id,
+        "valid": validation.valid,
+        "readonly": validation.readonly,
+        "tables": validation.tables if validation.valid else [],
+        "columns": validation.columns if validation.valid else [],
+        "limit_applied": validation.limit_applied and validation.valid,
+        "rewritten_sql": shown_sql,
+        "risk_level": validation.risk_level,
+        "blocked_reason": errors[0] if errors else None,
+        "warnings": [clean_error(warning) for warning in validation.warnings],
+        "errors": errors,
+        "note": note,
+    }
 
 
 def _require_token(token: str) -> Callable[..., None]:

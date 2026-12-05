@@ -432,3 +432,24 @@ def _wait_for(url: str, timeout: float = 60) -> None:
             if time.monotonic() > deadline:
                 raise
             time.sleep(0.5)
+
+
+def test_proxy_caps_named_prepared_state_and_recovers(proxy_url: str, monkeypatch) -> None:
+    from querypilot.proxy import server
+
+    monkeypatch.setattr(server, "_MAX_PREPARED_STATEMENTS", 1)
+    with psycopg.connect(proxy_url, autocommit=True) as conn:
+        assert conn.execute("SELECT id FROM customers ORDER BY id", prepare=True).fetchall()
+        with pytest.raises(psycopg.errors.ProgramLimitExceeded, match="retained prepared statements"):
+            conn.execute("SELECT name FROM customers ORDER BY id", prepare=True)
+        assert conn.execute("SELECT id FROM customers ORDER BY id", prepare=True).fetchall()
+
+
+def test_proxy_bounds_result_bytes_and_recovers(proxy_url: str, monkeypatch) -> None:
+    from querypilot.proxy import upstream
+
+    monkeypatch.setattr(upstream, "MAX_RESULT_BYTES", 32)
+    with psycopg.connect(proxy_url, autocommit=True) as conn:
+        with pytest.raises(psycopg.errors.ProgramLimitExceeded, match="result is too large"):
+            conn.execute("SELECT id, name FROM customers ORDER BY id")
+        assert conn.execute("SELECT id FROM customers WHERE id = 1").fetchone() == (1,)

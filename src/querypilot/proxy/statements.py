@@ -22,6 +22,7 @@ from sqlglot.dialects.postgres import Postgres
 from sqlglot.tokens import Token, TokenType
 
 from querypilot.core.config import QueryPilotConfig
+from querypilot.core.limits import MAX_SQL_BYTES, InputSizeLimitError, require_size
 from querypilot.core.types import DatabaseSchema, ValidationResult
 from querypilot.validation.feedback import public_errors
 from querypilot.validation.validator import SQLValidator
@@ -225,6 +226,10 @@ class StatementPolicy:
 
     def classify(self, sql: str) -> Statement:
         try:
+            require_size(sql, MAX_SQL_BYTES, "SQL")
+        except InputSizeLimitError as exc:
+            return _reject("", "54000", str(exc))
+        try:
             tokens = _ProxyTokenizer(dialect="postgres").tokenize(sql)
         except sqlglot.errors.SqlglotError as exc:
             return _reject(sql, "42601", f"SQL parse error: {exc}")
@@ -238,7 +243,7 @@ class StatementPolicy:
 
         try:
             expression = sqlglot.parse_one(sql, read="postgres")
-        except sqlglot.errors.SqlglotError as exc:
+        except (sqlglot.errors.SqlglotError, RecursionError) as exc:
             return _reject(sql, "42601", f"SQL parse error: {exc}")
         if self._is_catalog_query(expression):
             if not self.allow_catalog:
