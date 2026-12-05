@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,9 @@ from querypilot.core.limits import (
 from querypilot.core.types import (
     DatabaseSchema,
     GeneratedSQL,
+    MetricDefinition,
+    MetricRequest,
+    NamedMetric,
     QueryExample,
     QueryPilotAnswer,
     QueryResult,
@@ -45,6 +49,12 @@ from querypilot.execution.formatter import explain_result
 from querypilot.execution.runner import execute
 from querypilot.generation.cascade import AttemptPlan, start_attempts
 from querypilot.generation.sql_generator import DemoSQLGenerator, SQLGenerator
+from querypilot.metrics.compiler import (
+    CompiledMetric,
+    MetricError,
+    compile_metric,
+    metric_tables,
+)
 from querypilot.schema.enrich import enrich_schema
 from querypilot.schema.pruning import prune_schema, visible_schema
 from querypilot.schema.sampling import apply_samples, cached_samples, clear_sample_cache
@@ -80,6 +90,7 @@ class QueryPilot:
         *,
         verified: VerifiedStore | None = None,
         verified_examples: int = 0,
+        metrics: Mapping[str, MetricDefinition] | None = None,
     ) -> None:
         if verified_examples < 0:
             raise ValueError("verified_examples must be 0 or more.")
@@ -96,6 +107,9 @@ class QueryPilot:
         # call, and the ``verified_examples`` closest ones go into the prompt.
         self.verified = verified
         self.verified_examples = verified_examples
+        # Named metrics (querypilot.yaml ``metrics:``): the model may answer with a
+        # metric request, which QueryPilot compiles to SQL (metrics.compiler).
+        self.metrics: dict[str, MetricDefinition] = dict(metrics or {})
 
     @classmethod
     def connect(
@@ -122,6 +136,7 @@ class QueryPilot:
         engine_kwargs: dict[str, Any] | None = None,
         verified: VerifiedStore | str | Path | None = None,
         verified_examples: int = 0,
+        metrics: Mapping[str, MetricDefinition | dict[str, Any]] | None = None,
     ) -> QueryPilot:
         """Connect to a SQLAlchemy URL or ``Engine``; the SQL dialect is inferred from it unless given.
 
@@ -133,6 +148,9 @@ class QueryPilot:
         validated and run under the access policy, without a model call.
         ``verified_examples`` adds that many similar approved entries to the
         prompt as few-shot examples (default 0: off).
+
+        ``metrics`` maps metric names to ``MetricDefinition``s (or dicts in the
+        querypilot.yaml ``metrics:`` shape); see ``query_metric``.
         """
         resolved_dialect = normalize_dialect(dialect) if dialect else dialect_from_url(database_url)
         config = QueryPilotConfig(
@@ -166,6 +184,10 @@ class QueryPilot:
             audit_metadata=audit_metadata,
             verified=VerifiedStore(verified) if isinstance(verified, str | Path) else verified,
             verified_examples=verified_examples,
+            metrics={
+                name: MetricDefinition.model_validate(definition)
+                for name, definition in (metrics or {}).items()
+            },
         )
 
     @classmethod
@@ -249,8 +271,34 @@ class QueryPilot:
                 "tables": [self._with_samples(table) for table in pruned.tables],
                 "hints": list(self.config.hints),
                 "examples": self.verified_examples_for(question),
+                "metrics": self.visible_metrics(),
             }
         )
+
+    def visible_metrics(self) -> list[NamedMetric]:
+        """The configured metrics whose tables are all visible to the caller."""
+        if not self.metrics:
+            return []
+        visible = self.visible_schema()
+        return [
+            NamedMetric(name=name, **definition.model_dump())
+            for name, definition in self.metrics.items()
+            if all(visible.get_table(table) is not None for table in metric_tables(definition))
+        ]
+
+    def compile_metric(self, request: MetricRequest | dict[str, Any]) -> CompiledMetric:
+        """The SQL for a metric request; raises ``MetricError`` saying what to change.
+
+        Only metrics and tables visible to the caller are used. The SQL is not run
+        or validated here: ``query_metric`` (and ``ask``) validate it like any query.
+        """
+        parsed = request if isinstance(request, MetricRequest) else MetricRequest.model_validate(request)
+        metrics = {metric.name: MetricDefinition(**metric.model_dump(exclude={"name"})) for metric in self.visible_metrics()}
+        return compile_metric(parsed, metrics, self.visible_schema(), max_rows=self.config.max_rows)
+
+    def query_metric(self, request: MetricRequest | dict[str, Any]) -> QueryResult:
+        """Compile a metric request and run it through ``execute_sql`` (validation, access policy)."""
+        return self.execute_sql(self.compile_metric(request).sql)
 
     def verified_examples_for(self, question: str, k: int | None = None) -> list[QueryExample]:
         """Up to ``k`` (default ``verified_examples``) approved entries closest to ``question``.
@@ -405,6 +453,7 @@ class QueryPilot:
             execution_time_ms=result.execution_time_ms,
             access_policy=validation.access_policy,
             verified_id=run.verified_id,
+            metric=run.metric,
             **_tier_fields(run),
         )
         return QueryPilotAnswer(
@@ -421,6 +470,7 @@ class QueryPilot:
             escalated=run.escalated,
             escalation_reason=run.escalation_reason,
             verified_id=run.verified_id,
+            metric=run.metric,
         )
 
     def _generate_and_run(self, question: str) -> _GenerationRun:
@@ -467,104 +517,121 @@ class QueryPilot:
             return True
 
         while True:
-            if generated.sql is None:
-                if attempts.has_attempts and not expanded and self._schema_was_pruned(context):
-                    # The model could not answer from the pruned schema (often a table the
-                    # question names only indirectly): retry once with a much larger context.
-                    expanded = True
-                    context = self.schema_for_prompt(
-                        question, token_budget=self.config.schema_token_budget * _EXPANDED_BUDGET_FACTOR
-                    )
-                    started = time.perf_counter()
-                    generated = self._generate(question, context, attempts)
-                    run.generate_ms += _elapsed_ms(started)
-                    run.generated = generated
-                    run.repair_attempts += 1
-                    continue
-                details = "; ".join(clean_error(e) for e in generated.errors) or "no SQL was returned"
-                if run.failure is None or run.failure == "generation":
-                    run.failure = "generation"
-                    run.error = f"Could not generate SQL: {details}"
-                if escalate("no_sql"):
-                    continue
-                break
-
-            sql = generated.sql
-            run.sql = sql
-            started = time.perf_counter()
-            validation = self.validate_sql(sql)
-            run.validate_ms += _elapsed_ms(started)
-            run.validation = validation
-
-            outcome: str
-            if not validation.valid or validation.rewritten_sql is None:
-                fix = (
-                    fix_unknown_column(validation.errors, hint_schema, sql)
-                    if run.deterministic_repairs < _MAX_DETERMINISTIC_REPAIRS
-                    else None
-                )
-                if fix is not None:
-                    # One misspelled column with a single close match: rename it and
-                    # validate again, without a model call or an attempt.
-                    run.deterministic_repairs += 1
-                    self._write_audit_record(
-                        operation="repair_sql",
-                        question=question,
-                        sql=fix.sql,
-                        executed=False,
-                        details={
-                            "repair": "deterministic",
-                            "column": fix.column,
-                            "replacement": fix.replacement,
-                        },
-                        tier=attempts.label,
-                    )
-                    generated = generated.model_copy(update={"sql": fix.sql})
-                    run.generated = generated
-                    continue
-                # The model sees errors without the names of hidden tables and columns;
-                # the audit record (audit_error) keeps the originals.
-                errors = public_errors(validation.errors)
-                details = "; ".join(errors) or "unknown validation error"
-                run.failure, run.error = "validation", f"SQL validation failed: {details}"
-                full = "; ".join(clean_error(error) for error in validation.errors)
-                run.audit_error = f"SQL validation failed: {full or details}"
-                hints = repair_hints(errors, hint_schema, sql)
-                feedback = errors + [f"Hint: {hint}" for hint in hints]
+            metric_error: str | None = None
+            if generated.sql is None and generated.metric is not None:
+                # The model chose a named metric: compile it, then validate and run the
+                # SQL like any other (access policy included).
+                generated, metric_error = self._compile_generated(generated)
+                run.generated = generated
+            if metric_error is not None:
+                assert generated.metric is not None
+                sql = generated.metric.model_dump_json(exclude_defaults=True)
+                run.sql = sql
+                validation = ValidationResult(valid=False, readonly=True, errors=[metric_error])
+                run.validation = validation
+                run.failure, run.error = "validation", f"Metric query failed: {metric_error}"
+                run.audit_error = run.error
+                feedback = [metric_error]
                 outcome = "validation"
             else:
+                if generated.sql is None:
+                    if attempts.has_attempts and not expanded and self._schema_was_pruned(context):
+                        # The model could not answer from the pruned schema (often a table the
+                        # question names only indirectly): retry once with a much larger context.
+                        expanded = True
+                        context = self.schema_for_prompt(
+                            question, token_budget=self.config.schema_token_budget * _EXPANDED_BUDGET_FACTOR
+                        )
+                        started = time.perf_counter()
+                        generated = self._generate(question, context, attempts)
+                        run.generate_ms += _elapsed_ms(started)
+                        run.generated = generated
+                        run.repair_attempts += 1
+                        continue
+                    details = "; ".join(clean_error(e) for e in generated.errors) or "no SQL was returned"
+                    if run.failure is None or run.failure == "generation":
+                        run.failure = "generation"
+                        run.error = f"Could not generate SQL: {details}"
+                    if escalate("no_sql"):
+                        continue
+                    break
+
+                sql = generated.sql
+                run.sql = sql
                 started = time.perf_counter()
-                try:
-                    result = self._execute_validated(validation)
-                except ResultSizeLimitError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - database errors become feedback
-                    run.execute_ms += _elapsed_ms(started)
-                    # The model's own SQL, not the rewritten one: redaction keeps its
-                    # names and literals but not row-filter values.
-                    lines = describe_db_error(exc, hint_schema, sql)
-                    run.failure = "execution"
-                    run.error = f"SQL execution failed: {lines[0].removeprefix('Database error: ')}"
-                    run.audit_error = f"SQL execution failed: {clean_db_message(exc)}"
-                    feedback = [lines[0], *(f"Hint: {hint}" for hint in lines[1:])]
-                    outcome = "execution"
+                validation = self.validate_sql(sql)
+                run.validate_ms += _elapsed_ms(started)
+                run.validation = validation
+
+                outcome: str
+                if not validation.valid or validation.rewritten_sql is None:
+                    fix = (
+                        fix_unknown_column(validation.errors, hint_schema, sql)
+                        if run.deterministic_repairs < _MAX_DETERMINISTIC_REPAIRS
+                        else None
+                    )
+                    if fix is not None:
+                        # One misspelled column with a single close match: rename it and
+                        # validate again, without a model call or an attempt.
+                        run.deterministic_repairs += 1
+                        self._write_audit_record(
+                            operation="repair_sql",
+                            question=question,
+                            sql=fix.sql,
+                            executed=False,
+                            details={
+                                "repair": "deterministic",
+                                "column": fix.column,
+                                "replacement": fix.replacement,
+                            },
+                            tier=attempts.label,
+                        )
+                        generated = generated.model_copy(update={"sql": fix.sql, "metric": None})
+                        run.generated = generated
+                        continue
+                    # The model sees errors without the names of hidden tables and columns;
+                    # the audit record (audit_error) keeps the originals.
+                    errors = public_errors(validation.errors)
+                    details = "; ".join(errors) or "unknown validation error"
+                    run.failure, run.error = "validation", f"SQL validation failed: {details}"
+                    full = "; ".join(clean_error(error) for error in validation.errors)
+                    run.audit_error = f"SQL validation failed: {full or details}"
+                    hints = repair_hints(errors, hint_schema, sql)
+                    feedback = errors + [f"Hint: {hint}" for hint in hints]
+                    outcome = "validation"
                 else:
-                    run.execute_ms += _elapsed_ms(started)
-                    if result.row_count > 0:
-                        run.succeed(generated, validation, result, tier=attempts.label)
-                        return run
-                    if reviewed_empty or not attempts.can_repair:
+                    started = time.perf_counter()
+                    try:
+                        result = self._execute_validated(validation)
+                    except ResultSizeLimitError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - database errors become feedback
+                        run.execute_ms += _elapsed_ms(started)
+                        # The model's own SQL, not the rewritten one: redaction keeps its
+                        # names and literals but not row-filter values.
+                        lines = describe_db_error(exc, hint_schema, sql)
+                        run.failure = "execution"
+                        run.error = f"SQL execution failed: {lines[0].removeprefix('Database error: ')}"
+                        run.audit_error = f"SQL execution failed: {clean_db_message(exc)}"
+                        feedback = [lines[0], *(f"Hint: {hint}" for hint in lines[1:])]
+                        outcome = "execution"
+                    else:
+                        run.execute_ms += _elapsed_ms(started)
+                        if result.row_count > 0:
+                            run.succeed(generated, validation, result, tier=attempts.label)
+                            return run
+                        if reviewed_empty or not attempts.can_repair:
+                            empty_fallback = (generated, validation, result, attempts.label)
+                            run.failure, run.error, run.audit_error = None, None, None
+                            if escalate("empty"):
+                                continue
+                            run.succeed(generated, validation, result, tier=attempts.label)
+                            return run
                         empty_fallback = (generated, validation, result, attempts.label)
                         run.failure, run.error, run.audit_error = None, None, None
-                        if escalate("empty"):
-                            continue
-                        run.succeed(generated, validation, result, tier=attempts.label)
-                        return run
-                    empty_fallback = (generated, validation, result, attempts.label)
-                    run.failure, run.error, run.audit_error = None, None, None
-                    reviewed_empty = True
-                    feedback = [EMPTY_RESULT_FEEDBACK]
-                    outcome = "empty"
+                        reviewed_empty = True
+                        feedback = [EMPTY_RESULT_FEEDBACK]
+                        outcome = "empty"
 
             run.feedback.append(feedback)
             if not attempts.can_repair:
@@ -598,6 +665,15 @@ class QueryPilot:
         else:
             run.tier = attempts.label
         return run
+
+    def _compile_generated(self, generated: GeneratedSQL) -> tuple[GeneratedSQL, str | None]:
+        """``generated`` with its metric request compiled to SQL, or the reason it could not be."""
+        assert generated.metric is not None
+        try:
+            compiled = self.compile_metric(generated.metric)
+        except MetricError as exc:
+            return generated, str(exc)
+        return generated.model_copy(update={"sql": compiled.sql}), None
 
     def _serve_verified(self, question: str) -> _GenerationRun | None:
         """Answer ``question`` with its verified SQL, or None to fall back to the model.
@@ -698,6 +774,7 @@ class QueryPilot:
             audit_metadata=metadata or AuditMetadata(),
             verified=self.verified,
             verified_examples=self.verified_examples,
+            metrics=self.metrics,
         )
         scoped._schema_cache = self._schema_cache
         scoped._generation_budget = self._generation_budget
@@ -790,6 +867,8 @@ class _GenerationRun:
     tier: str | None = None
     # The verified query that answered without a model call.
     verified_id: int | None = None
+    # The named metric the answer's SQL was compiled from.
+    metric: str | None = None
 
     @property
     def escalated(self) -> bool:
@@ -808,6 +887,7 @@ class _GenerationRun:
         tier: str | None = None,
     ) -> None:
         self.tier = tier
+        self.metric = generated.metric.name if generated.metric is not None else None
         self.generated = generated
         self.sql = generated.sql
         self.validation = validation

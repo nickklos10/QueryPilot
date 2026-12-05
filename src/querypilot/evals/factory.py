@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from querypilot import QueryPilot
+from querypilot.core.types import MetricDefinition
 from querypilot.evals.cost import (
     AnthropicCostTracker,
     CascadeCostTracker,
@@ -163,6 +164,7 @@ def build_qp_factory(
     max_generation_attempts: int = 3,
     verified: VerifiedStore | None = None,
     verified_examples: int = 0,
+    metrics: Mapping[str, MetricDefinition] | None = None,
 ) -> QueryPilotFactory:
     def _make(case: BenchmarkCase) -> QueryPilot:
         url = case.fixture_db or database_url
@@ -176,6 +178,7 @@ def build_qp_factory(
             generator=generator,
             verified=verified,
             verified_examples=verified_examples,
+            metrics=metrics,
         )
 
     return _make

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ColumnSchema(BaseModel):
@@ -40,6 +42,58 @@ class TableSchema(BaseModel):
         return next((column for column in self.columns if column.name.lower() == lowered), None)
 
 
+METRIC_FILTER_OPS = ("=", "!=", ">", ">=", "<", "<=", "in", "not in", "between", "is null", "is not null")
+
+
+class MetricDefinition(BaseModel):
+    """A named metric from the ``metrics:`` section of querypilot.yaml.
+
+    ``sql`` is the aggregate expression (``SUM(invoices.amount_cents) / 100.0``)
+    and ``table`` the table it aggregates; ``filters`` always apply. Columns are
+    written ``table.column`` in the database's dialect. ``dimensions`` are the
+    columns a query may group or filter by; the compiler joins their tables by
+    following foreign keys from ``table``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: str = ""
+    sql: str
+    table: str
+    filters: list[str] = Field(default_factory=list)
+    dimensions: list[str] = Field(default_factory=list)
+    time_dimension: str | None = None
+
+
+class NamedMetric(MetricDefinition):
+    name: str
+
+
+class MetricFilter(BaseModel):
+    dimension: str
+    op: str = "="
+    values: list[str | int | float] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _single_value(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "value" in data and "values" not in data:
+            data = {**data, "values": [data["value"]]}
+            data.pop("value")
+        return data
+
+
+class MetricRequest(BaseModel):
+    """A query of a named metric: what the model returns instead of SQL when a metric fits."""
+
+    name: str
+    dimensions: list[str] = Field(default_factory=list)
+    filters: list[MetricFilter] = Field(default_factory=list)
+    # day, week, month, quarter or year; groups by the metric's time dimension.
+    time_grain: str | None = None
+    limit: int | None = Field(default=None, ge=1)
+
+
 class QueryExample(BaseModel):
     """A question with SQL a person approved for it, shown to the model as a few-shot example."""
 
@@ -56,6 +110,8 @@ class DatabaseSchema(BaseModel):
     # Verified questions similar to the one being asked (QueryPilot.schema_for_prompt
     # with verified_examples > 0). Prompt-only: left out of serialized schemas.
     examples: list[QueryExample] = Field(default_factory=list, exclude=True)
+    # Named metrics the caller may query (QueryPilot.schema_for_prompt). Prompt-only.
+    metrics: list[NamedMetric] = Field(default_factory=list, exclude=True)
 
     def get_table(self, name: str) -> TableSchema | None:
         parts = [part.strip('"').lower() for part in name.split(".")]
@@ -105,6 +161,8 @@ class GeneratedSQL(BaseModel):
     sql: str | None
     explanation: str | None = None
     errors: list[str] = Field(default_factory=list)
+    # Set instead of ``sql`` when the model chose a named metric; QueryPilot compiles it.
+    metric: MetricRequest | None = None
 
 
 class PolicyCheck(BaseModel):
@@ -162,3 +220,5 @@ class QueryPilotAnswer(BaseModel):
     escalation_reason: str | None = None
     # The verified query that answered the question without a model call, if any.
     verified_id: int | None = None
+    # The named metric that answered the question (compiled to ``sql``), if any.
+    metric: str | None = None

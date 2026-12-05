@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from querypilot.core.types import MetricDefinition
+
 CaseSource = Literal["authored", "audit_replay", "verified"]
 ExpectedFailureKind = Literal["validation", "generation", "execution"]
 
@@ -74,6 +76,9 @@ class BenchmarkSuite(BaseModel):
     fixture_dialect: str = "sqlite"
     thresholds: SuiteThresholds = Field(default_factory=SuiteThresholds)
     comparison: ComparisonConfig = Field(default_factory=ComparisonConfig)
+    # Named metrics the client gets for this suite (same shape as querypilot.yaml ``metrics:``),
+    # so questions they cover run through the metrics layer.
+    metrics: dict[str, MetricDefinition] = Field(default_factory=dict)
     cases: list[BenchmarkCase]
 
     @model_validator(mode="after")

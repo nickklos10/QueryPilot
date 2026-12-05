@@ -22,6 +22,7 @@ from querypilot.core.limits import (
     ResultSizeLimitError,
 )
 from querypilot.core.types import ColumnSchema, DatabaseSchema, TableSchema
+from querypilot.metrics.compiler import TIME_GRAINS, MetricError
 from querypilot.validation.feedback import (
     clean_error,
     describe_db_error,
@@ -45,6 +46,8 @@ TOOL_KEYS = (
 )
 # Advertised only when the client has a verified query store.
 VERIFIED_TOOL_KEY = "find_verified_query"
+# Advertised only when the client has named metrics.
+METRIC_TOOL_KEYS = ("list_metrics", "query_metric")
 ROW_FILTER_NOTE = (
     "Row-level filters from the access policy were applied, so the results only "
     "include rows you are allowed to see."
@@ -67,6 +70,8 @@ _TITLES = {
     "run_sql": "Run SQL",
     "ask_database": "Ask the database",
     VERIFIED_TOOL_KEY: "Find a verified query",
+    "list_metrics": "List metrics",
+    "query_metric": "Query a metric",
 }
 
 
@@ -105,7 +110,7 @@ class QueryPilotToolkit:
         self.querypilot = querypilot
         self.max_payload_chars = max_payload_chars
         self.max_cell_chars = max_cell_chars
-        self._names = {key: key for key in (*TOOL_KEYS, VERIFIED_TOOL_KEY)}
+        self._names = {key: key for key in (*TOOL_KEYS, VERIFIED_TOOL_KEY, *METRIC_TOOL_KEYS)}
         self._names.update(names or {})
         if include_ask is None:
             from querypilot.generation.sql_generator import DemoSQLGenerator
@@ -115,6 +120,8 @@ class QueryPilotToolkit:
         self._tools = [
             self._build(key) for key in TOOL_KEYS if key != "ask_database" or include_ask
         ]
+        if querypilot.metrics:
+            self._tools.extend(self._build(key) for key in METRIC_TOOL_KEYS)
         if querypilot.verified is not None:
             self._tools.append(self._build(VERIFIED_TOOL_KEY))
 
@@ -230,13 +237,18 @@ class QueryPilotToolkit:
             "run_sql": self._run_sql,
             "ask_database": self._ask_database,
             VERIFIED_TOOL_KEY: self._find_verified_query,
+            "list_metrics": self._list_metrics,
+            "query_metric": self._query_metric,
         }
+        parameters = _object_schema(properties)
+        if key == "query_metric":
+            parameters["required"] = ["metric"]
         return QueryPilotTool(
             key=key,
             name=self.name_of(key),
             title=_TITLES[key],
             description=description,
-            parameters=_object_schema(properties),
+            parameters=parameters,
             handler=handlers[key],
         )
 
@@ -383,6 +395,39 @@ class QueryPilotToolkit:
             payload["verified"] = True
         _add_note(payload, row_note)
         return _with_note_last(payload)
+
+    def _list_metrics(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        metrics = [
+            {
+                "name": metric.name,
+                "description": metric.description,
+                "dimensions": metric.dimensions,
+                "time_dimension": metric.time_dimension,
+            }
+            for metric in self.querypilot.visible_metrics()
+        ]
+        return {"ok": True, "metrics": metrics, "time_grains": list(TIME_GRAINS)}
+
+    def _query_metric(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        name = _string_argument(arguments, "metric")
+        request = {
+            "name": name,
+            "dimensions": arguments.get("dimensions") or [],
+            "filters": arguments.get("filters") or [],
+            "time_grain": arguments.get("time_grain") or None,
+            "limit": arguments.get("limit") or None,
+        }
+        try:
+            compiled = self.querypilot.compile_metric(request)
+        except (MetricError, ValueError) as exc:
+            return _error(
+                clean_error(str(exc)),
+                [f"Call {self.name_of('list_metrics')} for each metric's dimensions and time dimension."],
+            )
+        payload = self._run_sql({"sql": compiled.sql})
+        if payload.get("ok"):
+            payload = {"ok": True, "metric": compiled.name, **{k: v for k, v in payload.items() if k != "ok"}}
+        return payload
 
     def _find_verified_query(self, arguments: dict[str, Any]) -> dict[str, Any]:
         question = _string_argument(arguments, "question")
@@ -595,6 +640,54 @@ def _tool_specs(
                 "so you control the query."
             ),
             {"question": {"type": "string", "description": "The question to answer."}},
+        ),
+        "list_metrics": (
+            (
+                "List the named metrics (e.g. revenue, active users) with their description, "
+                "the dimensions you can group and filter by, and the time dimension. When a "
+                f"metric answers the question, use {n('query_metric')} instead of writing SQL: "
+                "the metric's definition is the agreed one."
+            ),
+            {},
+        ),
+        "query_metric": (
+            (
+                "Compute a named metric, grouped by any of its dimensions and filtered on them, "
+                "optionally by a time grain (day, week, month, quarter, year) of its time "
+                "dimension. QueryPilot writes, validates and runs the SQL and returns it with the "
+                f"rows. Get the names from {n('list_metrics')}."
+            ),
+            {
+                "metric": {"type": "string", "description": "Metric name."},
+                "dimensions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Dimensions to group by, as table.column.",
+                },
+                "filters": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "dimension": {"type": "string"},
+                            "op": {
+                                "type": "string",
+                                "enum": ["=", "!=", ">", ">=", "<", "<=", "in", "not in", "between",
+                                         "is null", "is not null"],
+                            },
+                            "values": {"type": "array", "items": {"type": ["string", "number"]}},
+                        },
+                        "required": ["dimension", "op"],
+                    },
+                    "description": "Conditions on the metric's dimensions.",
+                },
+                "time_grain": {
+                    "type": "string",
+                    "enum": ["day", "week", "month", "quarter", "year"],
+                    "description": "Group by this grain of the metric's time dimension.",
+                },
+                "limit": {"type": "integer", "description": "Maximum rows."},
+            },
         ),
         VERIFIED_TOOL_KEY: (
             (

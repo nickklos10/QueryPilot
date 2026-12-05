@@ -4,7 +4,14 @@ import json
 import re
 from typing import Any
 
-from querypilot.core.types import DatabaseSchema, GeneratedSQL, ValidationResult
+from pydantic import ValidationError
+
+from querypilot.core.types import (
+    DatabaseSchema,
+    GeneratedSQL,
+    MetricRequest,
+    ValidationResult,
+)
 from querypilot.generation.prompt_builder import (
     SQLGenerationPrompt,
     build_sql_generation_prompt,
@@ -19,6 +26,53 @@ SQL_JSON_SCHEMA: dict[str, Any] = {
             "explanation": {"type": "string"},
         },
         "required": ["sql", "explanation"],
+        "additionalProperties": False,
+    },
+    "strict": True,
+}
+
+_NULLABLE_STRINGS = {"type": "array", "items": {"type": "string"}}
+
+# Used instead of SQL_JSON_SCHEMA when named metrics are offered: the model fills
+# either ``sql`` or ``metric`` and sets the other to null.
+METRIC_JSON_SCHEMA: dict[str, Any] = {
+    "name": "querypilot_sql_or_metric",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "sql": {"type": ["string", "null"]},
+            "metric": {
+                "anyOf": [
+                    {"type": "null"},
+                    {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "dimensions": _NULLABLE_STRINGS,
+                            "filters": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "dimension": {"type": "string"},
+                                        "op": {"type": "string"},
+                                        "values": _NULLABLE_STRINGS,
+                                    },
+                                    "required": ["dimension", "op", "values"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "time_grain": {"type": ["string", "null"]},
+                            "limit": {"type": ["integer", "null"]},
+                        },
+                        "required": ["name", "dimensions", "filters", "time_grain", "limit"],
+                        "additionalProperties": False,
+                    },
+                ]
+            },
+            "explanation": {"type": "string"},
+        },
+        "required": ["sql", "metric", "explanation"],
         "additionalProperties": False,
     },
     "strict": True,
@@ -65,7 +119,7 @@ class OpenAISQLGenerator:
             "model": self.model,
             "input": _openai_input(prompt, explicit_breakpoint=explicit),
             "max_output_tokens": self.max_output_tokens,
-            "text": {"format": {"type": "json_schema", **SQL_JSON_SCHEMA}},
+            "text": {"format": {"type": "json_schema", **(METRIC_JSON_SCHEMA if prompt.metrics else SQL_JSON_SCHEMA)}},
         }
         if explicit:
             # Explicit-only mode: cache exactly the prefix that ends at the
@@ -356,15 +410,22 @@ def _generated_from_text(question: str, text: str) -> GeneratedSQL:
             errors=[f"LLM response was not valid JSON: {exc}"],
         )
 
+    if not isinstance(payload, dict):
+        return GeneratedSQL(question=question, sql=None, errors=["LLM response was not a JSON object."])
+    explanation = payload.get("explanation")
+    explanation = explanation if isinstance(explanation, str) else None
+    metric = payload.get("metric")
+    if isinstance(metric, dict):
+        try:
+            request = MetricRequest.model_validate(metric)
+        except ValidationError as exc:
+            message = "; ".join(error["msg"] for error in exc.errors())
+            return GeneratedSQL(question=question, sql=None, errors=[f"LLM metric request was invalid: {message}"])
+        return GeneratedSQL(question=question, sql=None, metric=request, explanation=explanation)
     sql = payload.get("sql")
     if not isinstance(sql, str) or not sql.strip():
         return GeneratedSQL(question=question, sql=None, errors=["LLM response did not include SQL."])
-    explanation = payload.get("explanation")
-    return GeneratedSQL(
-        question=question,
-        sql=sql.strip(),
-        explanation=explanation if isinstance(explanation, str) else None,
-    )
+    return GeneratedSQL(question=question, sql=sql.strip(), explanation=explanation)
 
 
 def _strip_code_fence(text: str) -> str:

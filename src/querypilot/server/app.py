@@ -159,6 +159,7 @@ def create_app(
             "tier": answer.tier,
             "escalated": answer.escalated,
             "verified": answer.verified_id is not None,
+            "metric": answer.metric,
             "note": note,
             "data_is_untrusted": True,
         }

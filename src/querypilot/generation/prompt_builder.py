@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from sqlglot import exp
 
 from querypilot.core.limits import MAX_PROMPT_BYTES, require_size
-from querypilot.core.types import ColumnSchema, DatabaseSchema, TableSchema
+from querypilot.core.types import ColumnSchema, DatabaseSchema, NamedMetric, TableSchema
 
 _DIALECT_NAMES = {
     "sqlite": "SQLite",
@@ -53,6 +53,8 @@ class SQLGenerationPrompt(BaseModel):
     instructions: str
     context: str
     request: str
+    # True when named metrics are offered: the model may return a metric request instead of SQL.
+    metrics: bool = False
 
     @property
     def user_prompt(self) -> str:
@@ -97,11 +99,26 @@ def build_sql_generation_prompt(
         "When you are given a previous attempt to review, keep it if it is already "
         "correct, otherwise return a corrected query."
     )
+    if schema.metrics:
+        instructions += (
+            " Named metrics are listed after the schema. When one metric answers the question, "
+            "return it instead of SQL and QueryPilot writes the query: "
+            '{"sql": null, "metric": {"name": "<metric>", "dimensions": ["<table.column>", ...], '
+            '"filters": [{"dimension": "<table.column>", "op": "<one of =, !=, >, >=, <, <=, in, '
+            'not in, between, is null, is not null>", "values": ["<value>", ...]}], '
+            '"time_grain": <null or one of "day", "week", "month", "quarter", "year">, '
+            '"limit": <null or a number>}, "explanation": "<one short sentence>"}. '
+            "Use only that metric's listed dimensions, for both grouping and filters; a time grain "
+            "groups by its time dimension. When no metric fits, write the SQL and set metric to null."
+        )
 
     context_parts = [f"Schema ({dialect}):", build_schema_context(schema)]
     if schema.hints:
         context_parts.extend(["", "Business rules / hints:"])
         context_parts.extend(f"- {hint}" for hint in schema.hints)
+    if schema.metrics:
+        context_parts.extend(["", "Metrics:"])
+        context_parts.extend(_render_metric(metric) for metric in schema.metrics)
     context = "\n".join(context_parts)
 
     parts: list[str] = []
@@ -137,9 +154,29 @@ def build_sql_generation_prompt(
     elif validation_errors:
         parts.extend(["", "Notes from checking an earlier query:"])
         parts.extend(f"- {line}" for line in validation_errors)
-    prompt = SQLGenerationPrompt(instructions=instructions, context=context, request="\n".join(parts))
+    prompt = SQLGenerationPrompt(
+        instructions=instructions,
+        context=context,
+        request="\n".join(parts),
+        metrics=bool(schema.metrics),
+    )
     require_size(prompt.user_prompt, MAX_PROMPT_BYTES, "SQL generation prompt")
     return prompt
+
+
+def _render_metric(metric: NamedMetric) -> str:
+    line = f"- {metric.name}"
+    if metric.description:
+        line += f": {_one_line(metric.description)}"
+    line += f". = {_one_line(metric.sql)} from {metric.table}"
+    if metric.filters:
+        line += " where " + " and ".join(_one_line(text) for text in metric.filters)
+    dimensions = [name for name in metric.dimensions if name != metric.time_dimension]
+    if dimensions:
+        line += f". Dimensions: {', '.join(dimensions)}"
+    if metric.time_dimension:
+        line += f". Time dimension: {metric.time_dimension}"
+    return line + "."
 
 
 def build_schema_context(schema: DatabaseSchema) -> str:

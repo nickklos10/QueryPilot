@@ -8,6 +8,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Metrics layer.** A `metrics:` section in `querypilot.yaml` defines named
+  metrics (an aggregate expression, its table, fixed filters, dimensions and a
+  time dimension). `ask` offers them in the cached prompt prefix, and the model
+  returns either a metric request or, when no metric fits, the SQL, in one
+  call. `querypilot.metrics.compile_metric` compiles requests to SQL for
+  every dialect in the connector table with sqlglot. It joins along foreign
+  keys, refuses one-to-many joins that would inflate the aggregate, and
+  supports day/week/month/quarter/year grains and structured filters. Compiled
+  SQL goes through the validator and the access policy like raw SQL. New
+  toolkit/MCP tools `list_metrics` and `query_metric`;
+  `QueryPilot.compile_metric` / `query_metric`; `querypilot metrics init`
+  (drafts definitions from the verified store's frequent aggregations) and
+  `querypilot metrics list`; suite-level `metrics:` and `eval run --metrics`.
+  `QueryPilotAnswer`, `QueryAuditRecord` and `CaseResult` gain `metric`;
+  `SuiteReport` gains `metric_answers`, `metric_answer_rate` and
+  `metric_correct`.
 - **Verified query cache.** `VerifiedStore` keeps approved question/SQL
   pairs in SQLite, with who approved each one, when, and a fingerprint of every
   table it reads. A question that matches an approved one (ignoring case,

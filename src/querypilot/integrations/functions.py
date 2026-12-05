@@ -47,7 +47,7 @@ def tool_function(
     def emit(payload: dict[str, Any]) -> Any:
         return to_json(payload) if as_json else payload
 
-    if tool.key == "list_tables":
+    if tool.key in {"list_tables", "list_metrics"}:
 
         def function() -> dict[str, Any]:
             return emit(toolkit.dispatch(name, {}))
@@ -66,6 +66,24 @@ def tool_function(
 
         def function(sql: str) -> dict[str, Any]:
             return emit(toolkit.dispatch(name, {"sql": sql}))
+
+    elif tool.key == "query_metric":
+
+        def function(
+            metric: str,
+            dimensions: list[str] | None = None,
+            filters: list[dict[str, Any]] | None = None,
+            time_grain: str | None = None,
+            limit: int | None = None,
+        ) -> dict[str, Any]:
+            arguments = {
+                "metric": metric,
+                "dimensions": dimensions,
+                "filters": filters,
+                "time_grain": time_grain,
+                "limit": limit,
+            }
+            return emit(toolkit.dispatch(name, arguments))
 
     elif tool.key in {"ask_database", "find_verified_query"}:
 
