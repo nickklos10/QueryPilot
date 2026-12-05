@@ -114,16 +114,36 @@ class OpenAISQLGenerator:
         return self._create(question, prompt)
 
     def _create(self, question: str, prompt: SQLGenerationPrompt) -> GeneratedSQL:
-        response = self.client.responses.create(
-            model=self.model,
-            input=_openai_input(prompt),
-            max_output_tokens=self.max_output_tokens,
-            text={"format": {"type": "json_schema", **(METRIC_JSON_SCHEMA if prompt.metrics else SQL_JSON_SCHEMA)}},
-        )
+        explicit = supports_explicit_cache_breakpoints(self.model)
+        request: dict[str, Any] = {
+            "model": self.model,
+            "input": _openai_input(prompt, explicit_breakpoint=explicit),
+            "max_output_tokens": self.max_output_tokens,
+            "text": {"format": {"type": "json_schema", **(METRIC_JSON_SCHEMA if prompt.metrics else SQL_JSON_SCHEMA)}},
+        }
+        if explicit:
+            # Explicit-only mode: cache exactly the prefix that ends at the
+            # breakpoint, and do not write the per-call request (it would be
+            # billed at the write rate and never reused).
+            request["prompt_cache_options"] = {"mode": "explicit"}
+        response = self.client.responses.create(**request)
         return _generated_from_text(question, _extract_openai_text(response))
 
 
-def _openai_input(prompt: SQLGenerationPrompt) -> list[dict[str, Any]]:
+_OPENAI_FAMILY = re.compile(r"gpt-(\d+)(?:\.(\d+))?(?![\d.])")
+
+
+def supports_explicit_cache_breakpoints(model: str) -> bool:
+    """Whether OpenAI accepts ``prompt_cache_breakpoint`` for ``model`` (GPT-5.6 and later)."""
+    match = _OPENAI_FAMILY.match(model)
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2) or 0)) >= (5, 6)
+
+
+def _openai_input(
+    prompt: SQLGenerationPrompt, *, explicit_breakpoint: bool = False
+) -> list[dict[str, Any]]:
     """Responses API ``input`` ordered for OpenAI's automatic prefix caching.
 
     The instructions go in a leading developer message rather than top-level
@@ -131,13 +151,21 @@ def _openai_input(prompt: SQLGenerationPrompt) -> list[dict[str, Any]]:
     ``input`` and billed at the uncached rate even on a cache hit. The schema
     context is its own user message, not part of the developer message: it
     carries stored values and comments from the database, which stay data. Both
-    are byte-identical across questions and repairs, and each message ending is
-    a cache lookup boundary, so the per-call request in the last message is the
-    only part that changes.
+    are byte-identical across questions and repairs; the per-call request in the
+    last message is the only part that changes.
+
+    With ``explicit_breakpoint`` the schema block carries an explicit cache
+    breakpoint. OpenAI stores cache entries only where a write ends, and the
+    implicit breakpoint falls after the request, so without it a new question
+    never matches and every call writes the whole prompt at the cache-write
+    rate (measured on gpt-6.2-sol: 0 tokens read, every prompt token written).
     """
+    context: dict[str, Any] = {"type": "input_text", "text": prompt.context}
+    if explicit_breakpoint:
+        context["prompt_cache_breakpoint"] = {"mode": "explicit"}
     return [
         {"role": "developer", "content": [{"type": "input_text", "text": prompt.instructions}]},
-        {"role": "user", "content": [{"type": "input_text", "text": prompt.context}]},
+        {"role": "user", "content": [context]},
         {"role": "user", "content": [{"type": "input_text", "text": prompt.request}]},
     ]
 
