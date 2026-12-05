@@ -26,6 +26,7 @@ from querypilot.generation.llm import (
     AnthropicSQLGenerator,
     OpenAISQLGenerator,
     min_cacheable_tokens,
+    supports_explicit_cache_breakpoints,
 )
 from querypilot.generation.prompt_builder import build_sql_generation_prompt
 from querypilot.validation.autofix import fix_unknown_column
@@ -162,6 +163,64 @@ def test_openai_repair_keeps_the_cacheable_prefix() -> None:
 
     assert calls[0]["input"][:2] == calls[1]["input"][:2]
     assert "SELECT nope FROM t" in calls[1]["input"][2]["content"][0]["text"]
+
+
+def _openai_request(model: str) -> dict[str, Any]:
+    calls: list[dict[str, Any]] = []
+
+    def create(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return SimpleNamespace(output_text='{"sql": "SELECT 1", "explanation": "x"}')
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    OpenAISQLGenerator(client=client, model=model).generate("q", _schema(), 10)
+    return calls[0]
+
+
+def test_openai_gpt_5_6_and_later_cache_the_prefix_with_an_explicit_breakpoint() -> None:
+    # The implicit breakpoint lands after the question, so without this marker a
+    # new question never hits the cache and every call pays the write rate.
+    request = _openai_request("gpt-6.2-sol")
+
+    assert request["prompt_cache_options"] == {"mode": "explicit"}
+    developer, context, question = (message["content"] for message in request["input"])
+    assert context[0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
+    assert "prompt_cache_breakpoint" not in developer[0]
+    assert "prompt_cache_breakpoint" not in question[0]
+
+
+@pytest.mark.parametrize("model", ["gpt-5.5", "gpt-4o-mini", "gpt-test"])
+def test_openai_models_before_gpt_5_6_send_no_cache_options(model: str) -> None:
+    request = _openai_request(model)
+
+    assert "prompt_cache_options" not in request
+    assert all(
+        "prompt_cache_breakpoint" not in block
+        for message in request["input"]
+        for block in message["content"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "supported"),
+    [
+        ("gpt-6.2-sol", True),
+        ("gpt-6-astra", True),
+        ("gpt-6.1-sol-healthcare", True),
+        ("gpt-5.6-sol", True),
+        ("gpt-7", True),
+        ("gpt-5.5", False),
+        ("gpt-5.5-pro", False),
+        ("gpt-5", False),
+        ("gpt-4o-mini", False),
+        ("gpt-4.1", False),
+        ("gpt-image-2.6-flare", False),
+        ("chat-latest", False),
+        ("llama3.1", False),
+    ],
+)
+def test_explicit_cache_breakpoints_are_gated_to_gpt_5_6_and_later(model: str, supported: bool) -> None:
+    assert supports_explicit_cache_breakpoints(model) is supported
 
 
 # --------------------------------------------------------------------- cache usage and price
