@@ -24,9 +24,19 @@ DEFAULT_LOCAL_MODEL = "llama3.1"
 
 
 def build_generator(
-    name: str, *, model: str | None = None, base_url: str | None = None
+    name: str,
+    *,
+    model: str | None = None,
+    base_url: str | None = None,
+    effort: str | None = None,
+    thinking: str | None = None,
 ) -> SQLGenerator:
+    """Build a named generator. ``effort``/``thinking`` apply to ``anthropic`` only."""
     normalized = name.lower()
+    if (effort or thinking) and normalized != "anthropic":
+        raise ValueError(
+            f"effort and thinking apply to the anthropic generator only, not {name!r}."
+        )
     if normalized == "demo":
         return DemoSQLGenerator()
     if normalized == "openai":
@@ -36,7 +46,9 @@ def build_generator(
     if normalized == "anthropic":
         from querypilot.generation.llm import AnthropicSQLGenerator
 
-        return AnthropicSQLGenerator(model=model or DEFAULT_ANTHROPIC_MODEL)
+        return AnthropicSQLGenerator(
+            model=model or DEFAULT_ANTHROPIC_MODEL, effort=effort, thinking=thinking
+        )
     if normalized == "openai-compatible":
         from querypilot.generation.llm import OpenAICompatibleSQLGenerator
 

@@ -69,6 +69,22 @@ def add_connection_args(parser: argparse.ArgumentParser, *, generator: bool = Tr
         )
         parser.add_argument("--model", default=os.getenv("QUERYPILOT_MODEL"))
         parser.add_argument("--base-url", default=os.getenv("QUERYPILOT_BASE_URL"))
+        _add_anthropic_tuning_args(parser)
+
+
+def _add_anthropic_tuning_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--effort",
+        default=os.getenv("QUERYPILOT_EFFORT"),
+        choices=["low", "medium", "high", "xhigh", "max"],
+        help="Anthropic only: output_config.effort (default: the model's own).",
+    )
+    parser.add_argument(
+        "--thinking",
+        default=os.getenv("QUERYPILOT_THINKING"),
+        choices=["default", "adaptive", "off"],
+        help="Anthropic only: thinking mode (default: the model's own).",
+    )
 
 
 def connect_from_args(args: argparse.Namespace):
@@ -81,6 +97,10 @@ def connect_from_args(args: argparse.Namespace):
         generator_settings.model = args.model
     if getattr(args, "base_url", None):
         generator_settings.base_url = args.base_url
+    if getattr(args, "effort", None):
+        generator_settings.effort = args.effort
+    if getattr(args, "thinking", None):
+        generator_settings.thinking = args.thinking
     config.generator = generator_settings
     if args.hint:
         config.hints = [*config.hints, *args.hint]

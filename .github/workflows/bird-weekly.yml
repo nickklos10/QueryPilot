@@ -19,7 +19,9 @@ env:
   # 100 simple / 80 moderate / 40 challenging, seeded: the same cases every week.
   BIRD_SAMPLE: simple=100,moderate=80,challenging=40
   BIRD_SEED: "20261021"
-  GENERATORS: anthropic:claude-haiku-5-5,anthropic:claude-sonnet-5-5
+  # Each model at its defaults, plus the cheaper setting worth measuring
+  # before building a cascade: Haiku without thinking, Sonnet at low effort.
+  GENERATORS: anthropic:claude-haiku-5-5,anthropic:claude-haiku-5-5@nothink,anthropic:claude-sonnet-5-5,anthropic:claude-sonnet-5-5@low
 
 jobs:
   bird:

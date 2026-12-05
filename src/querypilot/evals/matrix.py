@@ -22,14 +22,22 @@ class MatrixError(ValueError):
     """Raised for an unusable --generators value."""
 
 
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_THINKING_OPTIONS = {"nothink": "off", "think": "adaptive"}
+
+
 @dataclass(frozen=True)
 class GeneratorSpec:
     provider: str
     model: str | None = None
+    effort: str | None = None
+    thinking: str | None = None
 
     @property
     def label(self) -> str:
-        return f"{self.provider}:{self.model}" if self.model else self.provider
+        label = f"{self.provider}:{self.model}" if self.model else self.provider
+        options = [o for o in (self.effort, _thinking_option(self.thinking)) if o]
+        return f"{label}@{'+'.join(options)}" if options else label
 
     @property
     def slug(self) -> str:
@@ -43,24 +51,35 @@ class MatrixResult:
 
 
 def parse_generator_specs(value: str) -> list[GeneratorSpec]:
-    """Parse ``provider[:model],...``.
+    """Parse ``provider[:model][@options],...``.
 
     Only the first colon splits, so local model tags such as
-    ``openai-compatible:llama3.1:8b`` keep their own colon.
+    ``openai-compatible:llama3.1:8b`` keep their own colon. Anthropic entries
+    take ``@`` options joined by ``+``: an effort level (``low`` .. ``max``),
+    ``nothink`` (thinking off) or ``think`` (adaptive thinking), e.g.
+    ``anthropic:claude-haiku-5-5@low+nothink``.
     """
     specs: list[GeneratorSpec] = []
     for raw in value.split(","):
         item = raw.strip()
         if not item:
             continue
-        provider, _, model = item.partition(":")
+        head, _, options = item.partition("@")
+        provider, _, model = head.partition(":")
         provider = provider.strip().lower()
         if provider not in GENERATOR_NAMES:
             raise MatrixError(
                 f"Unknown generator {provider!r} in {item!r}. "
                 f"Supported: {', '.join(GENERATOR_NAMES)}."
             )
-        specs.append(GeneratorSpec(provider=provider, model=model.strip() or None))
+        effort, thinking = _parse_options(item, options)
+        if (effort or thinking) and provider != "anthropic":
+            raise MatrixError(f"@options apply to anthropic generators only: {item!r}.")
+        specs.append(
+            GeneratorSpec(
+                provider=provider, model=model.strip() or None, effort=effort, thinking=thinking
+            )
+        )
     if not specs:
         raise MatrixError("--generators needs at least one provider[:model].")
     labels = [spec.label for spec in specs]
@@ -68,6 +87,26 @@ def parse_generator_specs(value: str) -> list[GeneratorSpec]:
     if duplicates:
         raise MatrixError(f"Duplicate generators: {', '.join(duplicates)}.")
     return specs
+
+
+def _parse_options(item: str, options: str) -> tuple[str | None, str | None]:
+    effort: str | None = None
+    thinking: str | None = None
+    for raw in filter(None, (o.strip().lower() for o in options.split("+"))):
+        if raw in _EFFORTS and effort is None:
+            effort = raw
+        elif raw in _THINKING_OPTIONS and thinking is None:
+            thinking = _THINKING_OPTIONS[raw]
+        else:
+            raise MatrixError(
+                f"Bad option {raw!r} in {item!r}; use one effort level "
+                f"({', '.join(_EFFORTS)}) and/or one of nothink, think."
+            )
+    return effort, thinking
+
+
+def _thinking_option(thinking: str | None) -> str | None:
+    return {value: key for key, value in _THINKING_OPTIONS.items()}.get(thinking or "")
 
 
 def run_matrix(
@@ -90,7 +129,14 @@ def run_matrix(
     spent money.
     """
     generators = [
-        build_generator(spec.provider, model=spec.model, base_url=base_url) for spec in specs
+        build_generator(
+            spec.provider,
+            model=spec.model,
+            base_url=base_url,
+            effort=spec.effort,
+            thinking=spec.thinking,
+        )
+        for spec in specs
     ]
 
     reports: list[SuiteReport] = []

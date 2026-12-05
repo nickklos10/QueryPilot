@@ -21,6 +21,10 @@ class GeneratorSettings(BaseModel):
     provider: str = "auto"
     model: str | None = None
     base_url: str | None = None
+    # Anthropic only: output_config.effort (low .. max) and thinking
+    # (default | adaptive | off). None keeps the model's own defaults.
+    effort: str | None = None
+    thinking: str | None = None
 
 
 class ProjectConfig(BaseModel):
@@ -83,7 +87,13 @@ def build_generator(settings: GeneratorSettings) -> Any:
     from querypilot.evals.factory import build_generator as build_named_generator
 
     name = resolve_generator_name(settings.provider)
-    return build_named_generator(name, model=settings.model, base_url=settings.base_url)
+    return build_named_generator(
+        name,
+        model=settings.model,
+        base_url=settings.base_url,
+        effort=settings.effort,
+        thinking=settings.thinking,
+    )
 
 
 def connect_project(config: ProjectConfig, **overrides: Any):
