@@ -246,7 +246,7 @@ querypilot eval import --format bird --dataset ~/data/bird/dev \
     --output suites/bird_hard --sample simple=100,moderate=80,challenging=40 --seed 20261021
 ```
 
-Imported cases are tagged with their difficulty, so the report's tag rollups show each bucket. `.github/workflows/bird-weekly.yml` runs this sample through Haiku 5.5 and Sonnet 5.5 every Monday and posts the leaderboard to the run summary; it needs an `ANTHROPIC_API_KEY` repository secret.
+Imported cases are tagged with their difficulty, so the report's tag rollups show each bucket. `.github/workflows/bird-weekly.yml` runs this sample through Haiku 5.5 (default and thinking off) and Sonnet 5.5 (default and low effort) every Monday and posts the leaderboard to the run summary; it needs an `ANTHROPIC_API_KEY` repository secret.
 
 ## CI Gate
 
@@ -377,6 +377,14 @@ qp = QueryPilot.connect(
     generator=AnthropicSQLGenerator(model="claude-sonnet-4-20250514"),
 )
 ```
+
+Claude 5-family models (Haiku 5.5, Sonnet 5.5, Opus 5.5 and later) think by default, and thinking tokens count against `max_tokens`. QueryPilot gives those models a 16,000-token output cap instead of the 800 it uses for SQL alone; only tokens actually generated are billed. Tune them with `effort` and `thinking`:
+
+```python
+AnthropicSQLGenerator(model="claude-haiku-5-5", effort="low", thinking="off")
+```
+
+`effort` is `low` to `max` and `None` keeps the model's default. `thinking` is `"default"` (send nothing), `"adaptive"` or `"off"`. `"off"` is sent the way each model accepts it: `between_tools` on Sonnet 5.5, `disabled` elsewhere. It is refused for models that can't turn thinking off (Opus 5.5, Fable): use a lower effort there. A response cut off at `max_tokens` or refused comes back as a generation error that says so, not as invalid JSON. The same settings work as `--effort` / `--thinking` on `ask`, `serve`, `mcp` and `eval run`, as `generator.effort` / `generator.thinking` in `querypilot.yaml`, and as `@` options on `eval matrix` entries (`anthropic:claude-sonnet-5-5@low`, `anthropic:claude-haiku-5-5@low+nothink`).
 
 ### Local / open models
 

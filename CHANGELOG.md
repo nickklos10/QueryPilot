@@ -29,6 +29,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sample and runs Haiku 5.5 and Sonnet 5.5 through `eval matrix` on a schedule,
   posting the leaderboard to the run summary.
 - Pricing for Claude Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5.
+- **Effort and thinking for `AnthropicSQLGenerator`.** New `effort` (`low` ..
+  `max`) and `thinking` (`default`, `adaptive`, `off`) options. `off` is sent as
+  `between_tools` on Sonnet 5.5 and `disabled` elsewhere, and is refused where
+  the model can't turn thinking off. Also available as `--effort` /
+  `--thinking`, `generator.effort` / `generator.thinking` in `querypilot.yaml`,
+  and `@low+nothink`-style options on `eval matrix` entries.
 - **`querypilot trace` and `querypilot hooks`.** Observe and improve the SQL agents
   run through MCP and connector tools that QueryPilot cannot proxy, starting with
   Palantir Foundry's `run_sql_query_on_foundry_dataset` in Claude Code. Any other
@@ -206,6 +212,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Claude 5-family models think by default, and thinking tokens count against
+  `max_tokens`, so the generator's fixed 800-token cap could cut the answer off
+  and the cut-off text was reported as invalid JSON. Models that will think now
+  get a 16,000-token cap (still 800 otherwise; `max_tokens` overrides both), and
+  `stop_reason` `max_tokens` or `refusal` comes back as a generation error that
+  names it.
 - Eval cost counted only the last model call of each case, so repairs and the
   empty-result review were free in reports. Cases now sum every call
   (`CostTracker.case_usage`, recorded in `TokenUsage.calls`).

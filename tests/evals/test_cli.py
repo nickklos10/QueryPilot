@@ -81,7 +81,7 @@ def test_eval_run_openai_compatible_reads_base_url_from_env(
 
     captured: dict = {}
 
-    def _spy(name, *, model=None, base_url=None):
+    def _spy(name, *, model=None, base_url=None, effort=None, thinking=None):
         captured["name"] = name
         captured["model"] = model
         captured["base_url"] = base_url
@@ -126,7 +126,7 @@ def test_eval_run_openai_compatible_base_url_flag_overrides_env(
 
     captured: dict = {}
 
-    def _spy(name, *, model=None, base_url=None):
+    def _spy(name, *, model=None, base_url=None, effort=None, thinking=None):
         captured["base_url"] = base_url
         return DemoSQLGenerator()
 

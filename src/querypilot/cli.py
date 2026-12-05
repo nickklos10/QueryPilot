@@ -418,7 +418,9 @@ def _add_eval_matrix_args(parser: argparse.ArgumentParser) -> None:
             "Comma-separated provider[:model] entries, e.g. "
             "anthropic:claude-haiku-5-5,anthropic:claude-sonnet-5-5,"
             "openai-compatible:llama3.1. Providers: demo, openai, anthropic, "
-            "openai-compatible."
+            "openai-compatible. Anthropic entries take @options joined by '+': an "
+            "effort level (low..max), 'nothink' or 'think', e.g. "
+            "anthropic:claude-haiku-5-5@low+nothink."
         ),
     )
     parser.add_argument(
@@ -565,6 +567,18 @@ def _add_eval_run_args(parser: argparse.ArgumentParser) -> None:
         help="Path to write the JSON SuiteReport. Terminal output is always printed.",
     )
     parser.add_argument(
+        "--effort",
+        default=None,
+        choices=("low", "medium", "high", "xhigh", "max"),
+        help="Anthropic only: output_config.effort (default: the model's own).",
+    )
+    parser.add_argument(
+        "--thinking",
+        default=None,
+        choices=("default", "adaptive", "off"),
+        help="Anthropic only: thinking mode (default: the model's own).",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -634,7 +648,16 @@ def _eval_run(args: argparse.Namespace) -> int:
 
     suite = _load_runnable_suite(args)
 
-    generator = build_generator(args.generator, model=args.model, base_url=args.base_url)
+    try:
+        generator = build_generator(
+            args.generator,
+            model=args.model,
+            base_url=args.base_url,
+            effort=args.effort,
+            thinking=args.thinking,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     tracker_factory = build_cost_tracker_factory(args.generator)
     qp_factory = build_qp_factory(
         database_url=args.database_url or suite.fixture_db or "",
