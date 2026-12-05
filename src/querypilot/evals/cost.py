@@ -6,6 +6,8 @@ from typing import Any, NamedTuple, Protocol
 
 from pydantic import BaseModel
 
+from querypilot.core.threads import caller_thread
+
 # Per-token API prices as (input_per_1k_usd, output_per_1k_usd).
 #
 # Verify against the source pages before editing — prices change and models get
@@ -124,7 +126,8 @@ class _ResponseCapture:
     it. Each tracker registers a sink for its own thread, so eval workers that
     share one generator (``run_suite(max_workers>1)``) each see only their own
     case's calls. Calls made on a thread with no registered sink are not
-    recorded.
+    recorded; calls made through ``core.threads.map_in_threads`` count for
+    the thread that started them.
     """
 
     def __init__(self, inner: Any) -> None:
@@ -140,7 +143,8 @@ class _ResponseCapture:
 
     def create(self, *args: Any, **kwargs: Any) -> Any:
         response = self._inner.create(*args, **kwargs)
-        sink = self._sinks.get(threading.get_ident())
+        # Calls a case makes on worker threads (voting samples) count as the case's.
+        sink = self._sinks.get(caller_thread())
         if sink is not None:
             sink.append(response)
         return response

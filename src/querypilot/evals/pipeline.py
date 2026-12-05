@@ -15,7 +15,7 @@ from querypilot.audit import AuditMetadata, InMemoryAuditSink
 from querypilot.connectors.base import BaseConnector
 from querypilot.connectors.sqlite import SQLiteConnector, sqlite_database_path
 from querypilot.core.client import QueryPilot, _GenerationRun
-from querypilot.core.types import ValidationResult
+from querypilot.core.types import ValidationResult, VoteSummary
 from querypilot.evals.compare import RowsetMatch, compare_rows
 from querypilot.evals.cost import CostTracker, NullCostTracker, TokenUsage
 from querypilot.evals.suite import BenchmarkCase, ComparisonConfig
@@ -85,6 +85,8 @@ class CaseResult(BaseModel):
     verified_hit: bool | None = None
     # The named metric the answer was compiled from (metrics layer), if any.
     metric: str | None = None
+    # The multi-sample vote held after the cascade's first tier failed, if any.
+    vote: VoteSummary | None = None
 
     tags: list[str] = Field(default_factory=list)
     error: str | None = None
@@ -202,6 +204,7 @@ def _run_question_case(
         result.tier = run.tier
         result.escalated = run.escalated
         result.escalation_reason = run.escalation_reason
+        result.vote = run.vote
     return result
 
 

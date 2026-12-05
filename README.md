@@ -399,14 +399,14 @@ A misspelled column is fixed without calling the model. This applies when valida
 
 ### Model cascade
 
-A cascade sends each question to a cheap model first and calls the large one only when QueryPilot's own checks fail. Those checks are the validator, the database and the empty-result review, and they cost nothing:
+A cascade sends each question to a cheap model first and calls the large one only when QueryPilot's own checks fail. Those checks are the validator, the database, the empty-result review and the result-shape checks, and they cost nothing:
 
 ```yaml
 generator:
   cascade:
     - {provider: anthropic, model: claude-haiku-5-5, max_attempts: 2}
     - {provider: anthropic, model: claude-sonnet-5-5, max_attempts: 2}
-  escalate_on: [no_sql, validation, execution, empty]   # the default: all four
+  escalate_on: [no_sql, validation, execution, empty, shape]   # the default: all five
 ```
 
 Each tier has its own attempt budget; for a cascade, `max_attempts` replaces the client-wide `max_generation_attempts`. A question moves to the next tier when the current tier's last attempt ends in one of the `escalate_on` triggers:
@@ -415,6 +415,7 @@ Each tier has its own attempt budget; for a cascade, `max_attempts` replaces the
 - `validation`: the SQL still fails validation after repair.
 - `execution`: the database still rejects it after repair.
 - `empty`: the query returns no rows, even after the empty-result review.
+- `shape`: the result still looks wrong after a review (see below).
 
 The next tier starts fresh from the question rather than repairing the cheap tier's SQL. If the cheap tier found a valid empty result and the large tier then fails, the empty result is returned.
 
@@ -423,6 +424,26 @@ The next tier starts fresh from the question rather than repairing the cheap tie
 You can also build a cascade in code with `CascadeSQLGenerator([CascadeTier(cheap, max_attempts=2), CascadeTier(large)])`.
 
 To measure a cascade against a single model, use `eval run --cascade anthropic:claude-haiku-5-5>anthropic:claude-sonnet-5-5`, or add the same `>` form as an `eval matrix` entry. The report shows the escalation rate, the escalations by trigger, and the cost and answer count for each tier.
+
+**Result-shape checks.** A query can run and return rows and still be wrong. QueryPilot flags three common signs:
+
+- a column that is NULL in every row (a join that matched nothing, the wrong column, or an aggregate over no rows);
+- exact duplicate rows when the question asks for one row per item ("each", "every", "per");
+- more rows than the largest table the query reads, for plain joins without aggregation (a join multiplying rows). Table sizes come from a `COUNT(*)` per table under the access policy, cached until `refresh_schema`.
+
+A flagged result is handled like an empty one: the model gets one review with the issues, and a model that returns the same SQL keeps its answer. A cascade then escalates on `shape`, and the flagged result stays the fallback answer if everything after it fails. None of the 130 SaaSPulse gold queries is flagged. Turn the checks off with `result_checks: false` in `querypilot.yaml` or `QueryPilot.connect(..., result_checks=False)`.
+
+**Multi-sample voting** (off by default). When the first tier fails a question, voting draws a few fresh samples from that same tier before calling the next one:
+
+```yaml
+generator:
+  cascade: [...]
+  voting: {samples: 3, temperature: 0.7}
+```
+
+Each sample is validated and run like any answer. Samples that fail validation, error in the database, return no rows or fail a shape check don't vote. The rest are grouped by result: rows compared without column names or order, floats rounded to 4 places. If the largest group holds a strict majority of the samples drawn, its shortest SQL answers and the question stays on the cheap tier. Otherwise, ties included, the question escalates as before. Samples run in parallel within the client's generation budget (at most 4 calls at once, 120 a minute). OpenAI-compatible endpoints and pre-GPT-5 OpenAI models sample at `temperature`; reasoning models and Anthropic models sample at their default, which already varies between calls.
+
+`QueryPilotAnswer.vote` and the `ask` audit record report the vote (`samples`, `valid`, `agreeing`, `selected`), and each sample and the vote itself are audited. In code, use `CascadeSQLGenerator(tiers, voting=VotingSettings(samples=3))`. In evals, use `eval run --cascade cheap>large --vote 3`; the report adds the votes held, the answers a majority picked, and how many of them were correct. Voting has not yet been measured on BIRD, which is why it is off by default.
 
 ### Metrics layer
 

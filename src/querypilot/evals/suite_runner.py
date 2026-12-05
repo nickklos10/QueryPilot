@@ -104,6 +104,12 @@ class SuiteReport(BaseModel):
     metric_answer_rate: float | None = None
     metric_correct: int | None = None
 
+    # Multi-sample voting (None when no vote was held): question cases that held
+    # a vote, the ones a majority answered, and how many of those were correct.
+    votes_held: int | None = None
+    vote_answers: int | None = None
+    vote_correct: int | None = None
+
     tag_rollups: dict[str, TagRollup] = Field(default_factory=dict)
     failure_breakdown: dict[str, int] = Field(default_factory=dict)
     thresholds: SuiteThresholds
@@ -238,6 +244,7 @@ def _build_report(
     cascade = _cascade_stats(results)
     verified = _verified_stats(results)
     metric = _metric_stats(results)
+    voting = _vote_stats(results)
 
     tag_rollups = _build_tag_rollups(results)
     failure_breakdown = _build_failure_breakdown(results)
@@ -287,6 +294,7 @@ def _build_report(
         **cascade,
         **verified,
         **metric,
+        **voting,
         tag_rollups=tag_rollups,
         failure_breakdown=failure_breakdown,
         thresholds=suite.thresholds,
@@ -366,6 +374,19 @@ def _metric_stats(results: list[CaseResult]) -> dict[str, Any]:
         "metric_answers": len(answered),
         "metric_answer_rate": len(answered) / len(questions) if questions else None,
         "metric_correct": sum(1 for r in answered if r.correctness_passed),
+    }
+
+
+def _vote_stats(results: list[CaseResult]) -> dict[str, Any]:
+    """Votes held, answers they picked and how many were correct; empty without votes."""
+    held = [r for r in results if r.vote is not None]
+    if not held:
+        return {}
+    answered = [r for r in held if r.vote is not None and r.vote.selected]
+    return {
+        "votes_held": len(held),
+        "vote_answers": len(answered),
+        "vote_correct": sum(1 for r in answered if r.correctness_passed),
     }
 
 

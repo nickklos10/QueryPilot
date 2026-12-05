@@ -8,6 +8,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Multi-sample voting** (off by default). With `generator.voting`
+  (`samples`, default 3; `temperature`, default 0.7), a cascade whose first
+  tier fails a question draws fresh samples from that tier before escalating,
+  validates and runs each, groups them by result fingerprint (sorted rows,
+  rounded floats) and answers with the largest group when it is a strict
+  majority. Ties and minorities escalate. Samples run in parallel within the
+  generation budget (4 concurrent, 120 a minute); `GenerationBudget.reserve`
+  gained a `wait` for queued samples, and eval cost tracking counts calls made
+  on worker threads. OpenAI generators gain `sample(..., temperature=)`.
+  `CascadeSQLGenerator(voting=VotingSettings(...))`, `eval run --vote N
+  [--vote-temperature T]`; `QueryPilotAnswer`, `QueryAuditRecord` and
+  `CaseResult` gain `vote`; `SuiteReport` gains `votes_held`, `vote_answers`
+  and `vote_correct`. Not yet measured on BIRD.
+- **Result-shape checks.** A result with an all-NULL column, duplicate rows
+  when the question asks for one row per item, or more rows than the largest
+  table a plain join reads gets one review, like an empty result, and
+  escalates a cascade on the new `shape` trigger (in the default
+  `escalate_on`). `result_checks: false` (config, `querypilot.yaml`,
+  `QueryPilot.connect`) turns them off. No SaaSPulse gold query is flagged.
 - **Metrics layer.** A `metrics:` section in `querypilot.yaml` defines named
   metrics (an aggregate expression, its table, fixed filters, dimensions and a
   time dimension). `ask` offers them in the cached prompt prefix, and the model

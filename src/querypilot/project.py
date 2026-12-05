@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from querypilot.access import AccessPolicy
 from querypilot.core.types import MetricDefinition
@@ -28,6 +28,15 @@ class CascadeTierSettings(BaseModel):
     name: str | None = None
 
 
+class VotingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    samples: int = Field(default=3, ge=2, le=9)
+    # Applied by generators whose model accepts it (OpenAI-compatible endpoints,
+    # pre-GPT-5 OpenAI models); null keeps every model's default sampling.
+    temperature: float | None = Field(default=0.7, ge=0, le=2)
+
+
 class GeneratorSettings(BaseModel):
     # auto picks openai or anthropic from the API keys in the environment, else demo.
     provider: str = "auto"
@@ -39,10 +48,13 @@ class GeneratorSettings(BaseModel):
     thinking: str | None = None
     # Model cascade, cheapest tier first: each tier gets max_attempts tries and
     # the next is called only when a tier fails on an escalate_on trigger
-    # (no_sql, validation, execution, empty; default: all). When set, the
+    # (no_sql, validation, execution, empty, shape; default: all). When set, the
     # single-generator fields above are ignored.
     cascade: list[CascadeTierSettings] | None = None
     escalate_on: list[str] | None = None
+    # Cascade only: before escalating past the first tier, draw this many fresh
+    # samples from it and use the result a majority agrees on (off by default).
+    voting: VotingConfig | None = None
 
 
 class VerifiedSettings(BaseModel):
@@ -65,6 +77,8 @@ class ProjectConfig(BaseModel):
     descriptions: dict[str, str] = Field(default_factory=dict)
     sample_values: int = Field(default=0, ge=0)
     schema_token_budget: int = Field(default=6000, ge=0)
+    # Result-shape checks (all-NULL columns, duplicate rows, join fan-out).
+    result_checks: bool = True
     access_policy: AccessPolicy | None = None
     generator: GeneratorSettings = Field(default_factory=GeneratorSettings)
     verified: VerifiedSettings = Field(default_factory=VerifiedSettings)
@@ -121,9 +135,12 @@ def build_generator(settings: GeneratorSettings) -> Any:
             [tier.model_dump() for tier in settings.cascade],
             escalate_on=settings.escalate_on,
             base_url=settings.base_url,
+            voting=settings.voting.model_dump() if settings.voting else None,
         )
     if settings.escalate_on is not None:
         raise ValueError("generator.escalate_on applies only with generator.cascade.")
+    if settings.voting is not None:
+        raise ValueError("generator.voting applies only with generator.cascade.")
     name = resolve_generator_name(settings.provider)
     return build_named_generator(
         name,
@@ -151,6 +168,7 @@ def connect_project(config: ProjectConfig, **overrides: Any):
         "descriptions": config.descriptions,
         "sample_values": config.sample_values,
         "schema_token_budget": config.schema_token_budget,
+        "result_checks": config.result_checks,
     }
     kwargs.update({key: value for key, value in overrides.items() if value is not None})
     if not kwargs.get("database_url"):

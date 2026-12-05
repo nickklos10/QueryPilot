@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from querypilot.core.types import ValidationResult
+from querypilot.core.types import ValidationResult, VoteSummary
 
 
 class AuditMetadata(BaseModel):
@@ -47,6 +47,8 @@ class QueryAuditRecord(BaseModel):
     verified_id: int | None = None
     # The named metric the SQL was compiled from (ask), if any.
     metric: str | None = None
+    # The multi-sample vote held for the question (ask), if any.
+    vote: VoteSummary | None = None
 
     @classmethod
     def create(
