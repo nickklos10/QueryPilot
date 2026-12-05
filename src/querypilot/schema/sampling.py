@@ -84,7 +84,9 @@ _SQLGLOT_DIALECTS = {"postgresql": "postgres", "mssql": "tsql", "mariadb": "mysq
 
 
 def table_is_visible(table: TableSchema, schema: DatabaseSchema, config: QueryPilotConfig) -> bool:
-    """False for blocked tables and tables outside a non-empty allowed_tables."""
+    """False for blocked tables and tables outside a non-empty allowed_tables (all, under deny_all)."""
+    if config.deny_all:
+        return False
     if schema.policy_keys(table) & {name.lower() for name in config.blocked_tables or []}:
         return False
     return not config.allowed_tables or bool(

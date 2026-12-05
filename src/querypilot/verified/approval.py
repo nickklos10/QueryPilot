@@ -42,8 +42,12 @@ def add_verified(
     *,
     approved_by: str | None = None,
     source: str = "manual",
+    policy: str | None = None,
 ) -> VerifiedQuery:
-    """Validate ``sql`` and store it as the approved answer to ``question``."""
+    """Validate ``sql`` and store it as the approved answer to ``question``.
+
+    ``policy`` scopes the entry to callers under that access policy; None serves everyone.
+    """
     tables, fingerprints = checked_tables(qp, sql)
     return store.add(
         question,
@@ -52,6 +56,7 @@ def add_verified(
         schema_fingerprint=fingerprints,
         approved_by=approved_by,
         source=source,
+        policy=policy,
     )
 
 
@@ -110,7 +115,8 @@ def propose_from_records(
         # The SQL as written, not the validator's rewrite: serving it validates it again.
         sql = record.sql or record.rewritten_sql
         assert record.question is not None and sql is not None
-        entry = store.propose(record.question, sql, source=source)
+        # An answer seen under one caller's policy is proposed for that policy only.
+        entry = store.propose(record.question, sql, source=source, policy=record.policy)
         if entry is None:
             duplicates += 1
         else:

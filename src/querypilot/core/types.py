@@ -199,6 +199,8 @@ class ValidationResult(BaseModel):
     access_policy: dict = Field(default_factory=dict)
     # Masking mode for each output column, by position (None means unmasked).
     output_masks: list[str | None] = Field(default_factory=list)
+    # Bind parameters of ``rewritten_sql`` (identity attributes from row filters).
+    parameters: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 

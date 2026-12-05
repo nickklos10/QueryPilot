@@ -85,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
     serve_parser.add_argument("--host", default=os.getenv("QUERYPILOT_HOST", "127.0.0.1"))
     serve_parser.add_argument("--port", type=int, default=int(os.getenv("QUERYPILOT_PORT", "8000")))
     serve_parser.add_argument("--eval-suite", help="Trusted eval suite or directory of SQLite fixture cases.")
+    # Callers come from bearer tokens; $QUERYPILOT_USER does not apply to the server.
+    serve_parser.set_defaults(user=None)
 
     mcp_parser = subparsers.add_parser("mcp", help="Run the QueryPilot MCP server.")
     add_connection_args(mcp_parser)
@@ -688,6 +690,8 @@ def _serve(args: argparse.Namespace) -> None:
     from querypilot.evals.factory import load_suite_or_dir
     from querypilot.server.app import create_app
 
+    if args.user:
+        raise SystemExit("`querypilot serve` resolves each caller from their bearer token; drop --user.")
     try:
         host = loopback_host(args.host)
         suite = load_suite_or_dir(args.eval_suite) if args.eval_suite else None

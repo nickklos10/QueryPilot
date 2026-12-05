@@ -440,7 +440,7 @@ class QueryPilotToolkit:
         visible = self.visible_schema()
         similar = [
             {"question": entry.question, "sql": entry.sql, "similarity": round(score, 3)}
-            for entry, score in qp.verified.similar(question, 3)
+            for entry, score in qp.verified.similar(question, 3, policy=qp.config.policy_name)
             if entry.readable_in(visible) and (match is None or entry.id != match.id)
         ]
         payload: dict[str, Any] = {"ok": True, "match": None, "similar": similar}

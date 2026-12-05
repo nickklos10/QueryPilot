@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from sys import getsizeof
+from typing import Any
 
 from querypilot.core.limits import ResultSizeLimitError
 from querypilot.core.types import DatabaseSchema
@@ -18,7 +19,11 @@ class BaseConnector(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def execute_readonly(self, sql: str) -> tuple[list[dict], int]:
+    def execute_readonly(
+        self, sql: str, params: Mapping[str, Any] | None = None, *, role: str | None = None
+    ) -> tuple[list[dict], int]:
+        """Run ``sql`` read-only, with bind ``params`` (``:name`` in the SQL) and, where the
+        database supports it, as ``role`` (Postgres ``SET LOCAL ROLE``)."""
         raise NotImplementedError
 
     @staticmethod
@@ -78,3 +83,8 @@ def _check_size(value: object, remaining: int) -> int:
 
 
 _END = object()
+
+
+def _bound(params: Mapping[str, Any] | None) -> tuple[dict[str, Any], ...]:
+    """Extra ``Connection.execute`` arguments: the bind parameters, when there are any."""
+    return (dict(params),) if params else ()

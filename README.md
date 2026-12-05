@@ -786,6 +786,56 @@ querypilot serve \
   }'
 ```
 
+### Per-user identity
+
+One policy for every caller is fine for a single agent. For a team, each query should run as the person asking. Name the callers in `querypilot.yaml` and map them, or their groups, to policies:
+
+```yaml
+identities:
+  alice:
+    token: ${ALICE_API_TOKEN}        # bearer token for the HTTP and MCP servers
+    groups: [emea]
+    attributes: {tenant_id: 1}
+    db_role: analyst_emea            # optional: Postgres SET ROLE for her queries
+  bob:
+    token: ${BOB_API_TOKEN}
+    groups: [emea]
+    attributes: {tenant_id: 2}
+access_policies:
+  - name: emea
+    groups: [emea]                   # or users: [alice]
+    row_filters: {orders: "tenant_id = :user.tenant_id"}
+    blocked_columns: {customers: [email]}
+```
+
+- A caller's policy is the first rule that names them or one of their groups, applied on top of `access_policy` (blocked columns add up, allowed columns intersect, row filters are ANDed, the strictest mask wins).
+- With `access_policies` set, a caller no rule matches, or a request with no identity at all, gets the deny policy: no table is visible or readable.
+- `:user.<attribute>` in a row filter becomes a bind parameter (`:qp_user_tenant_id`) with the caller's value. Values are never written into the SQL text, so `tenant_id: "1 OR 1=1"` matches nothing. A filter that names an attribute the caller lacks refuses the query.
+- The audit record's `actor` is the resolved identity, never a name the request claims, and `policy` names the rule that applied (`deny` when none did).
+
+Where the identity comes from:
+
+| Runtime | Identity |
+| --- | --- |
+| Python SDK | `qp.as_user("alice")` (looked up in `identities`) or `qp.as_user(Identity(name=..., attributes=...))` |
+| CLI | `querypilot sql --user alice ...` (or `QUERYPILOT_USER`); `ask`, `schema`, `verified` and `mcp` take it too |
+| FastAPI | the bearer token: an identity's `token` runs the request as that identity; the shared `QUERYPILOT_API_TOKEN` is an unidentified caller |
+| MCP over HTTP | the bearer token; requests without a known token get 401 |
+| MCP over stdio | `querypilot mcp --user alice`: the server acts for whoever started it |
+| `querypilot proxy` | the Postgres user name; an identity with a `token` must send it as the password |
+
+```python
+qp = QueryPilot.from_config()          # with access_policies set, this client can read nothing
+alice = qp.as_user("alice")            # her policy, attributes and database role
+alice.ask("Revenue by month this year")
+```
+
+**Running as the caller in the database.** `db_role` makes Postgres run the caller's queries with `SET LOCAL ROLE` (in the proxy, `SET ROLE` for the session, which clients cannot reset), so the database's own row-level security applies on top of QueryPilot's policy. For Snowflake, Databricks or any other database, give the identity its own `database_url`, for example one carrying their OAuth token (`${ALICE_SNOWFLAKE_URL}`); their queries run on that connection while the schema comes from the shared one. In the proxy, identity attributes are session settings the proxy sets at connect time (`set_config`, which clients cannot call).
+
+**Verified queries are kept per policy.** An entry added with `querypilot verified add --user alice` (or `--policy emea`) answers only callers under that policy; entries imported from audit logs keep the policy they were answered under. Entries without a policy answer everyone, and their SQL still runs under each caller's own policy.
+
+Known gaps: the proxy's catalog queries (`pg_catalog`, `information_schema`) are not filtered per identity, so a client can list table names its policy hides. Foundry's `trace` hooks already run with each user's own `FOUNDRY_TOKEN`.
+
 ## Current Scope
 
 Shipped:
@@ -796,7 +846,7 @@ Shipped:
 - one agent toolkit exposed for MCP, OpenAI, Anthropic, LangChain, LlamaIndex, OpenAI Agents SDK, Claude Agent SDK and plain functions
 - grounded generation: keys, foreign keys, comments, policy-safe sample values, business hints, and threshold-gated schema pruning
 - OpenAI, Anthropic and OpenAI-compatible (Ollama, vLLM, LM Studio) generators with a repair loop for validation errors, database errors and empty results
-- column policies, row filters and result masking
+- column policies, row filters and result masking, per caller with `identities` and `access_policies` (identity attributes bound as parameters, Postgres `SET ROLE`, per-user connections)
 - in-memory and JSONL audit logging
 - FastAPI server and MCP server runtimes
 - **eval-driven harness**: YAML/JSON suites, execution-truth correctness scoring, safety/repair/latency/cost metrics, per-tag rollups, failure-category breakdown, threshold violations, JSON and terminal reports

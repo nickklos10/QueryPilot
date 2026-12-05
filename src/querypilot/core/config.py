@@ -3,6 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from querypilot.access import AccessPolicy
+from querypilot.access.identity import AttributeValue
 from querypilot.core.safety_defaults import DEFAULT_BLOCKED_FUNCTIONS
 
 
@@ -41,3 +42,9 @@ class QueryPilotConfig(BaseModel):
     result_checks: bool = True
     safety_policy: SafetyPolicy = Field(default_factory=SafetyPolicy)
     access_policy: AccessPolicy = Field(default_factory=AccessPolicy)
+    # Set per caller (``IdentityRegistry.scoped_config``): the access_policies
+    # rule in force, the caller's attributes for ``:user.<name>`` in row
+    # filters, and whether every table is denied (no rule matched the caller).
+    policy_name: str | None = None
+    identity_attributes: dict[str, AttributeValue] = Field(default_factory=dict)
+    deny_all: bool = False

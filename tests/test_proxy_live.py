@@ -453,3 +453,52 @@ def test_proxy_bounds_result_bytes_and_recovers(proxy_url: str, monkeypatch) -> 
         with pytest.raises(psycopg.errors.ProgramLimitExceeded, match="result is too large"):
             conn.execute("SELECT id, name FROM customers ORDER BY id")
         assert conn.execute("SELECT id FROM customers WHERE id = 1").fetchone() == (1,)
+
+
+@pytest.fixture(scope="module")
+def identity_proxy(upstream_url: str) -> Iterator[QueryPilotProxy]:
+    from querypilot.access import IdentityRegistry
+
+    with psycopg.connect(upstream_url, autocommit=True) as conn:
+        conn.execute("DROP ROLE IF EXISTS qp_tenant2")
+        conn.execute("CREATE ROLE qp_tenant2 NOLOGIN")
+        conn.execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO qp_tenant2")
+    registry = IdentityRegistry(
+        {
+            "ann": {"token": "ann-secret", "attributes": {"tenant_id": 1}},
+            "ben": {"token": "ben-secret", "attributes": {"tenant_id": 2}, "db_role": "qp_tenant2"},
+        },
+        [{"name": "tenants", "users": ["ann", "ben"], "row_filters": {"customers": "tenant_id = :user.tenant_id"}}],
+    )
+    config = QueryPilotConfig(max_rows=MAX_ROWS, sample_values=0)
+    sink = InMemoryAuditSink()
+    with QueryPilotProxy(upstream_url, config=config, port=0, audit_sink=sink, identities=registry) as running:
+        yield running
+
+
+def test_proxy_runs_each_postgres_user_under_their_identity(identity_proxy: QueryPilotProxy) -> None:
+    host, port = identity_proxy.address
+
+    def connect(user: str, password: str | None = None):
+        return psycopg.connect(host=host, port=port, user=user, password=password, dbname="app")
+
+    with connect("ann", "ann-secret") as conn:
+        ann = conn.execute("SELECT name FROM customers ORDER BY id").fetchall()
+        ann_role = conn.execute("SELECT current_user").fetchone()[0]
+    with connect("ben", "ben-secret") as conn:
+        ben = conn.execute("SELECT name FROM customers ORDER BY id").fetchall()
+        ben_role = conn.execute("SELECT current_user").fetchone()[0]
+        with pytest.raises(psycopg.Error):
+            conn.execute("RESET ROLE")
+
+    assert ann == [("Ann",), ("Cy",)]
+    assert ben == [("Bob",)]
+    assert ann_role != "qp_tenant2"
+    assert ben_role == "qp_tenant2"
+    with pytest.raises(psycopg.OperationalError):
+        connect("ben", "ann-secret")
+    # A user no access policy names can connect but read nothing.
+    with connect("zed") as conn, pytest.raises(psycopg.Error, match="No access policy"):
+        conn.execute("SELECT name FROM customers")
+    audited = {(record.actor, record.policy) for record in identity_proxy.audit_sink.recent(50)}
+    assert {("ann", "tenants"), ("ben", "tenants"), ("zed", "deny")} <= audited

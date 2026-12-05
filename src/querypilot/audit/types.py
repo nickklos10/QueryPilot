@@ -29,10 +29,14 @@ class QueryAuditRecord(BaseModel):
     execution_time_ms: int | None = None
     error: str | None = None
     access_policy: dict = Field(default_factory=dict)
+    # The caller: the resolved identity when the client acts for one (``as_user``,
+    # a bearer token, the proxy's Postgres user), else what the request said.
     actor: str | None = None
     session_id: str | None = None
     app_name: str | None = None
     trace_id: str | None = None
+    # The access_policies rule the call ran under ("deny" when none matched the caller).
+    policy: str | None = None
     # Set for agent tool calls captured by `querypilot trace` and the Claude Code hooks.
     tool_name: str | None = None
     tool_call_id: str | None = None

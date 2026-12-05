@@ -13,6 +13,7 @@ closed instead of reaching the database unchecked.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import ClassVar
 
@@ -205,6 +206,45 @@ class Statement:
         return self.kind in ("catalog", "query", "show")
 
 
+# Identity attributes live in session settings the proxy sets at connection time
+# (``set_config``, which clients cannot call); row filters read them back with a cast.
+SETTING_PREFIX = "querypilot."
+_BOUND_PARAMETER = re.compile(r":(qp_user_[A-Za-z0-9_]+)")
+
+
+def _setting_type(value: object) -> str:
+    if isinstance(value, bool):
+        return "BOOLEAN"
+    if isinstance(value, int):
+        return "BIGINT"
+    if isinstance(value, float):
+        return "DOUBLE PRECISION"
+    return "TEXT"
+
+
+def setting_parameters(sql: str, parameters: dict) -> str:
+    """Replace identity bind parameters (``:qp_user_x``) with reads of the proxy's session settings."""
+    if not parameters:
+        return sql
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in parameters:
+            return match.group(0)
+        return f"CAST(current_setting('{SETTING_PREFIX}{name}') AS {_setting_type(parameters[name])})"
+
+    return _BOUND_PARAMETER.sub(replace, sql)
+
+
+def setting_values(attributes: dict) -> list[tuple[str, str]]:
+    """``(setting name, text value)`` for each identity attribute, for ``set_config``."""
+    values = []
+    for name, value in attributes.items():
+        text = ("true" if value else "false") if isinstance(value, bool) else str(value)
+        values.append((f"{SETTING_PREFIX}qp_user_{name}", text))
+    return values
+
+
 class StatementPolicy:
     """Routes statements for one proxy; shared by every client session."""
 
@@ -272,7 +312,7 @@ class StatementPolicy:
         return Statement(
             kind="query",
             sql=sql,
-            upstream_sql=validation.rewritten_sql,
+            upstream_sql=setting_parameters(validation.rewritten_sql, validation.parameters),
             validation=validation,
             output_masks=list(validation.output_masks),
         )

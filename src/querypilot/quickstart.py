@@ -60,6 +60,14 @@ def add_connection_args(parser: argparse.ArgumentParser, *, generator: bool = Tr
         default=None,
         help="Business rule or glossary entry for the model (repeatable).",
     )
+    parser.add_argument(
+        "--user",
+        default=os.getenv("QUERYPILOT_USER"),
+        help=(
+            "Act as this identity from querypilot.yaml: its access policy, attributes and "
+            "database role (default: $QUERYPILOT_USER). The HTTP servers take it from the bearer token."
+        ),
+    )
     if generator:
         parser.add_argument(
             "--generator",
@@ -112,6 +120,7 @@ def connect_from_args(args: argparse.Namespace):
             max_rows=args.max_rows,
             timeout_seconds=args.timeout_seconds,
             access_policy=_access_policy(args.access_policy_json),
+            identity=getattr(args, "user", None) or None,
         )
     except (ValueError, ImportError, FileNotFoundError) as exc:
         raise SystemExit(str(exc)) from exc
