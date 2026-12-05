@@ -97,6 +97,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Claude answers lost to prose around the JSON.** The Anthropic generator
+  asked for JSON in the prompt only; when a model wrote a sentence or a code
+  fence around it, the answer read as "no SQL". With thinking off, Haiku did
+  this on 6 of 65 natural-phrasing SaaSPulse questions, each escalating to
+  Sonnet. Current Claude models now get `output_config.format` with the
+  answer schema (as OpenAI already did), and JSON inside text is read for
+  every provider. On that suite the cascade's escalations went from 6 to 0,
+  its cost down 70% and its p95 latency from 4.7 s to 1.9 s.
 - **BigQuery cost guard estimated nothing.** The dry run went through the
   DB-API cursor, which sends dry runs to jobs.query and keeps no job for
   them, so every estimate came back without bytes and no query was ever
