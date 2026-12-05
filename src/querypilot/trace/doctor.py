@@ -16,6 +16,7 @@ warehouse, and how many successful queries it would have blocked by mistake.
 """
 from __future__ import annotations
 
+import copy
 import difflib
 import json
 import re
@@ -45,9 +46,10 @@ from querypilot.trace.classify import (
     UNRESOLVED_COLUMN,
     UPSTREAM,
 )
-from querypilot.trace.guard import guard_sql
+from querypilot.trace.guard import SchemaFetcher, guard_sql
 from querypilot.trace.schema_cache import (
     FOUNDRY_RID,
+    CachedDataset,
     SchemaCache,
     table_ref_name,
     table_refs,
@@ -136,6 +138,9 @@ class GuardReplay:
     # Successful queries those two rules would have sent back for a LIMIT or named columns.
     size_blocks_of_successes: int = 0
     too_large_row_limits: dict[str, int] = field(default_factory=dict)
+    # With a schema fetcher: schemas fetched from Foundry's API and refs it could not fetch.
+    fetched_schemas: int = 0
+    fetch_failures: int = 0
 
 
 @dataclass
@@ -169,6 +174,8 @@ class DoctorReport:
     findings: list[Finding]
     hints: list[str]
     descriptions: dict[str, str]
+    # The report covers calls from this time on (``--since``); None for all history.
+    since: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2, default=str)
@@ -264,12 +271,23 @@ def diagnose(
     max_rows: int = 200,
     max_star_columns: int | None = 20,
     redact: bool = True,
+    since: datetime | None = None,
+    fetcher: SchemaFetcher | None = None,
 ) -> DoctorReport:
+    """Diagnose ``calls``; with ``since``, only calls from then on are reported.
+
+    Earlier calls still warm the replayed schema cache, so the guard replay
+    judges the window's queries with the schemas the agent had already seen.
+    """
+    cache = SchemaCache()
+    guard = _replay_guard(
+        calls, cache, max_rows=max_rows, max_star_columns=max_star_columns, since=since, fetcher=fetcher
+    )
+    if since is not None:
+        calls = [c for c in calls if c.started_at is not None and c.started_at >= since]
     queries = [c for c in calls if c.kind == QUERY]
     ran = [c for c in queries if c.ran and c.status != NO_RESULT]
     failed = [c for c in ran if c.status == ERROR]
-    cache = SchemaCache()
-    guard = _replay_guard(calls, cache, max_rows=max_rows, max_star_columns=max_star_columns)
     redactor = Redactor(redact, cache)
     guard.caught_examples = [redactor.guard_text(e) for e in guard.caught_examples]
     guard.false_block_examples = [redactor.guard_text(e) for e in guard.false_block_examples]
@@ -299,6 +317,7 @@ def diagnose(
         findings=findings,
         hints=hints,
         descriptions=descriptions,
+        since=since.isoformat() if since else None,
     )
 
 
@@ -434,12 +453,33 @@ def _percentile(values: list[float], pct: float) -> float:
     return values[low] + (values[high] - values[low]) * (rank - low)
 
 
+class MemoFetcher:
+    """One fetch per ref for a replay: thousands of queries name the same few datasets."""
+
+    def __init__(self, fetcher: SchemaFetcher) -> None:
+        self.fetcher = fetcher
+        self.results: dict[str, CachedDataset | None] = {}
+
+    def fetch(self, ref: str) -> CachedDataset | None:
+        if ref not in self.results:
+            self.results[ref] = self.fetcher.fetch(ref)
+        hit = self.results[ref]
+        return copy.deepcopy(hit) if hit is not None else None
+
+
 def _replay_guard(
-    calls: list[ToolCall], cache: SchemaCache, *, max_rows: int, max_star_columns: int | None = None
+    calls: list[ToolCall],
+    cache: SchemaCache,
+    *,
+    max_rows: int,
+    max_star_columns: int | None = None,
+    since: datetime | None = None,
+    fetcher: SchemaFetcher | None = None,
 ) -> GuardReplay:
     replay = GuardReplay()
     caught: Counter = Counter()
     row_limits: Counter = Counter()
+    memo = MemoFetcher(fetcher) if fetcher is not None else None
     for call in calls:
         if call.kind == SCHEMA:
             if call.dataset is not None:
@@ -447,7 +487,16 @@ def _replay_guard(
             continue
         if not call.sql or not call.ran or call.status == NO_RESULT:
             continue
-        decision = guard_sql(call.sql, cache, dialect=call.dialect)
+        if since is not None and (call.started_at is None or call.started_at < since):
+            # Before the window: learn what the live hooks would have learned, count nothing.
+            if call.status == OK:
+                before = guard_sql(call.sql, cache, dialect=call.dialect)
+                if before.denied and before.rule == "schema":
+                    cache.evict(before.tables)
+                if call.header:
+                    cache.learn_from_select_star(call.sql, call.header, call.dialect)
+            continue
+        decision = guard_sql(call.sql, cache, dialect=call.dialect, fetcher=memo)
         # The size rules judged against the cache as it stood before this call.
         sized = guard_sql(
             call.sql,
@@ -485,6 +534,9 @@ def _replay_guard(
             row_limits[_bucket(_int(call.params.get("rowLimit")))] += 1
     replay.caught = dict(caught.most_common())
     replay.cached_datasets = len(cache)
+    if memo is not None:
+        replay.fetched_schemas = sum(hit is not None for hit in memo.results.values())
+        replay.fetch_failures = sum(hit is None for hit in memo.results.values())
     replay.too_large_row_limits = {k: row_limits[k] for k in _BUCKETS if k in row_limits}
     return replay
 
@@ -854,6 +906,8 @@ def render_markdown(report: DoctorReport, *, title: str = "QueryPilot trace doct
     r = report
     lines = [f"# {title}", ""]
     period = f"{r.first_call} to {r.last_call}" if r.first_call else "n/a"
+    if r.since:
+        period += f" (calls since {r.since[:10]})"
     lines += [
         f"Tools: {', '.join(f'`{t}`' for t in r.tools) or 'none'}. Period: {period}.",
         "",
@@ -918,6 +972,12 @@ def render_markdown(report: DoctorReport, *, title: str = "QueryPilot trace doct
         "checked. These are mostly datasets rebuilt with new columns after their schema was cached; "
         "live, the agent resends the query once and the hook drops the stale entry."),
     ]
+    if g.fetched_schemas or g.fetch_failures:
+        lines.append(
+            f"- Schemas fetched from Foundry's API during the replay: {g.fetched_schemas} "
+            f"({g.fetch_failures} refs could not be fetched). Replayed queries were judged against "
+            "today's schemas, so columns that existed only in the past count as failures stopped."
+        )
     if g.caught_examples:
         lines += ["", "Sample guard replies (redacted):", ""]
         lines += [f"- {e}" for e in g.caught_examples[:3]]
@@ -943,7 +1003,8 @@ def render_terminal(report: DoctorReport) -> str:
     r = report
     lat = r.latency
     out = [
-        f"{r.calls:,} query calls, {r.sessions} sessions; {r.failed:,} failed ({r.failure_rate:.1%})",
+        f"{r.calls:,} query calls, {r.sessions} sessions; {r.failed:,} failed ({r.failure_rate:.1%})"
+        + (f" since {r.since[:10]}" if r.since else ""),
     ]
     if lat.p50 is not None:
         out.append(f"latency p50 {lat.p50:.1f}s  p90 {lat.p90:.1f}s  >{lat.stall_seconds:.0f}s: {lat.stalls}")
@@ -958,7 +1019,8 @@ def render_terminal(report: DoctorReport) -> str:
         (f"guard replay: would stop {sum(r.guard.caught.values()) + r.guard.size_caught} failures "
         f"({sum(r.guard.caught.values())} by schema, {r.guard.size_caught} by row cap or SELECT *), "
         f"{r.guard.false_blocks} false schema blocks of {r.guard.successes_checked:,} checked successes, "
-        f"{r.guard.size_blocks_of_successes} successes sent back for a LIMIT or named columns"),
+        f"{r.guard.size_blocks_of_successes} successes sent back for a LIMIT or named columns"
+        + (f"; {r.guard.fetched_schemas} schemas fetched from the API" if r.guard.fetched_schemas else "")),
         "",
         "findings:",
     ]

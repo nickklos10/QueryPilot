@@ -65,6 +65,18 @@ def add_trace_parser(subparsers) -> None:
         "--suite", default=None, metavar="PATH", help="Also build the replay suite (needs --fixture-db)."
     )
     doctor_parser.add_argument("--fixture-db", default=None, help="Database URL for the exported suite's cases.")
+    doctor_parser.add_argument(
+        "--since",
+        default=None,
+        metavar="AGE|DATE",
+        help="Report only calls from this window: 7d, 24h, 2w, or a date (YYYY-MM-DD). "
+        "`--since 7d` is a weekly health report.",
+    )
+    doctor_parser.add_argument(
+        "--fetch-schemas",
+        action="store_true",
+        help="Replay the guard with schemas fetched from Foundry's API (needs FOUNDRY_HOST and FOUNDRY_TOKEN).",
+    )
     _add_tool_arg(doctor_parser)
 
 
@@ -186,9 +198,19 @@ def _trace_doctor(args: argparse.Namespace) -> int:
     from querypilot.trace.transcript import load_calls
 
     paths = args.paths or [DEFAULT_TRANSCRIPTS]
+    since = parse_since(args.since) if args.since else None
+    fetcher = None
+    if args.fetch_schemas:
+        from querypilot.trace.foundry_api import FoundrySchemaFetcher
+
+        fetcher = FoundrySchemaFetcher.from_env()
+        if fetcher is None:
+            raise SystemExit("--fetch-schemas needs FOUNDRY_HOST and FOUNDRY_TOKEN in the environment.")
     calls = load_calls(paths, _registry(args))
-    if not any(call.kind == "query" for call in calls):
-        print(f"No query tool calls found in {', '.join(paths)}.", file=sys.stderr)
+    in_window = [c for c in calls if since is None or (c.started_at is not None and c.started_at >= since)]
+    if not any(call.kind == "query" for call in in_window):
+        window = f" since {since.date().isoformat()}" if since else ""
+        print(f"No query tool calls found in {', '.join(paths)}{window}.", file=sys.stderr)
         return 1
     report = diagnose(
         calls,
@@ -196,6 +218,8 @@ def _trace_doctor(args: argparse.Namespace) -> int:
         max_rows=args.max_rows,
         max_star_columns=args.max_star_columns or None,
         redact=not args.no_redact,
+        since=since,
+        fetcher=fetcher,
     )
 
     fmt = args.format or _infer_format(args.output) or "terminal"
@@ -232,6 +256,23 @@ def _trace_doctor(args: argparse.Namespace) -> int:
             )
             print(f"Wrote {len(suite.cases)} cases to {write_suite(suite, args.suite)}")
     return 0
+
+
+def parse_since(value: str, now=None):
+    """``7d``, ``24h``, ``2w``, ``30m`` (ago) or an ISO date, as an aware UTC datetime."""
+    import re
+    from datetime import UTC, datetime, timedelta
+
+    now = now or datetime.now(UTC)
+    match = re.fullmatch(r"\s*(\d+)\s*([mhdw])\s*", value.lower())
+    if match:
+        amount, unit = int(match.group(1)), match.group(2)
+        return now - timedelta(**{{"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}[unit]: amount})
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise SystemExit(f"--since: expected an age like 7d, 24h or 2w, or a date, not {value!r}.") from None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _registry(args):
@@ -281,7 +322,13 @@ def _add_hook_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--require-schema",
         action="store_true",
-        help="With --guard: deny queries on datasets whose schema the agent has not fetched yet.",
+        help="With --guard: deny queries on datasets whose schema is not cached. Unnecessary with "
+        "FOUNDRY_HOST and FOUNDRY_TOKEN set: the guard fetches the schema itself.",
+    )
+    parser.add_argument(
+        "--no-fetch-schemas",
+        action="store_true",
+        help="With --guard: never fetch schemas from Foundry's API, even with FOUNDRY_HOST and FOUNDRY_TOKEN set.",
     )
     parser.add_argument(
         "--max-star-columns",

@@ -1,0 +1,14 @@
+{
+  "branchName": "master",
+  "endTransactionRid": "ri.foundry.main.transaction.0000018f-1c2d-3e4f-a5b6-c7d8e9f00a1b",
+  "versionId": "00000005-6f8e-7d9c-8b0a-1c2d3e4f5a6b",
+  "schema": {
+    "fieldSchemaList": [
+      {"name": "account_id", "type": "STRING", "nullable": false, "customMetadata": {"description": "CRM account key"}},
+      {"name": "account_name", "type": "STRING", "nullable": true, "customMetadata": {}},
+      {"name": "arr_usd", "type": "DOUBLE", "nullable": true, "customMetadata": {"description": "Annual recurring revenue"}},
+      {"name": "renewal_date", "type": "DATE", "nullable": true},
+      {"name": "updated_at", "type": "TIMESTAMP", "nullable": true}
+    ]
+  }
+}

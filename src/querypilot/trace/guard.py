@@ -7,11 +7,19 @@ datasets are all cached; anything it cannot parse or resolve is allowed
 (fail open), because a guard that blocks valid SQL costs more than it saves.
 It can also require a row cap (a LIMIT, or the tool's own row-limit input) and
 named columns instead of ``SELECT *`` on cached datasets wider than a threshold.
+
+With a ``fetcher`` (``trace.foundry_api``, from ``FOUNDRY_HOST``/``FOUNDRY_TOKEN``)
+the guard fetches the schema of a dataset the cache does not know before judging
+the query, and refetches a cached schema before blocking on it unless it was
+fetched in the last few minutes: a rebuilt dataset gains columns, and a stale
+entry must not block a valid query. In the ``foundry`` dialect (Ontology SQL) it
+also denies functions the engine rejects (``trace.foundry_sql``).
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Protocol
 
 import sqlglot
 from sqlglot import exp
@@ -19,6 +27,7 @@ from sqlglot import exp
 from querypilot.core.config import QueryPilotConfig, SafetyPolicy
 from querypilot.core.types import ColumnSchema, DatabaseSchema, TableSchema
 from querypilot.trace.classify import GUARD_PREFIX
+from querypilot.trace.foundry_sql import FOUNDRY_DIALECT, ontology_sql_problems
 from querypilot.trace.schema_cache import (
     FOUNDRY_RID,
     CachedDataset,
@@ -34,19 +43,34 @@ DENY = "deny"
 
 _RESOLUTION_ERRORS = ("Unknown column:", "Ambiguous column:", "Unknown table qualifier:")
 
+# A cached schema fetched from the API this recently is trusted without a refetch.
+REFETCH_AFTER_SECONDS = 300.0
+# A ref the API could not fetch is not retried for this long.
+FAILURE_RETRY_SECONDS = 900.0
+
+
+class SchemaFetcher(Protocol):
+    def fetch(self, ref: str) -> CachedDataset | None: ...
+
 
 @dataclass
 class GuardDecision:
     action: str = ALLOW
     reason: str | None = None
     # "schema" (unknown column/table), "star" (SELECT * on a wide dataset),
-    # "limit" (no row cap), "schema_required".
+    # "limit" (no row cap), "schema_required", "ontology_sql" (a function
+    # Ontology SQL rejects).
     rule: str | None = None
     # SQL with a LIMIT added, for callers that rewrite instead of denying.
     limited_sql: str | None = None
     # True when every referenced dataset was in the cache, so columns were checked.
     checked_columns: bool = False
     tables: list[str] = field(default_factory=list)
+    # The query rewritten so Ontology SQL accepts it (IF() as CASE WHEN).
+    rewritten_sql: str | None = None
+    # Schemas fetched from the API while deciding; the cache changed and should be saved.
+    fetched: list[str] = field(default_factory=list)
+    cache_changed: bool = False
 
     @property
     def denied(self) -> bool:
@@ -63,6 +87,8 @@ def guard_sql(
     require_schema: bool = False,
     schema_tool_hint: str = "the schema tool",
     max_star_columns: int | None = None,
+    fetcher: SchemaFetcher | None = None,
+    refetch_after: float = REFETCH_AFTER_SECONDS,
 ) -> GuardDecision:
     stripped = sql.strip().rstrip(";").strip()
     try:
@@ -92,6 +118,12 @@ def guard_sql(
 
     datasets = {name: cache.lookup(name) for name in names}
     missing = [name for name, dataset in datasets.items() if dataset is None]
+    if missing and fetcher is not None:
+        for name in missing:
+            if _fetchable(name) and not cache.recently_failed(name, FAILURE_RETRY_SECONDS):
+                _fetch_into(cache, fetcher, name, decision)
+        datasets = {name: cache.lookup(name) for name in names}
+        missing = [name for name, dataset in datasets.items() if dataset is None]
     if missing and require_schema:
         decision.action, decision.rule = DENY, "schema_required"
         decision.reason = _message(
@@ -106,8 +138,33 @@ def guard_sql(
     if names and not missing:
         decision.checked_columns = True
         problems = _column_problems(expression, refs, datasets, dialect) or _epoch_misuse(expression, datasets)
+        if problems and fetcher is not None:
+            # Refetch before blocking: the dataset may have been rebuilt since it was cached.
+            refreshed = False
+            for dataset in {id(d): d for d in datasets.values() if d is not None}.values():
+                ref = _fetch_ref(dataset)
+                if (
+                    ref
+                    and not dataset.fetched_within(refetch_after)
+                    and not cache.recently_failed(ref, FAILURE_RETRY_SECONDS)
+                ):
+                    refreshed |= _fetch_into(cache, fetcher, ref, decision, path=dataset.path)
+            if refreshed:
+                datasets = {name: cache.lookup(name) for name in names}
+                if all(datasets.values()):
+                    problems = _column_problems(expression, refs, datasets, dialect) or _epoch_misuse(
+                        expression, datasets
+                    )
         if problems:
             decision.action, decision.rule = DENY, "schema"
+            decision.reason = _message(problems)
+            return decision
+
+    if dialect == FOUNDRY_DIALECT:
+        problems, rewritten = ontology_sql_problems(stripped, expression)
+        if problems:
+            decision.action, decision.rule = DENY, "ontology_sql"
+            decision.rewritten_sql = rewritten
             decision.reason = _message(problems)
             return decision
 
@@ -126,6 +183,40 @@ def guard_sql(
         decision.action = DENY
         decision.reason = _message(problems)
     return decision
+
+
+def _fetchable(ref: str) -> bool:
+    return bool(FOUNDRY_RID.fullmatch(ref)) or ref.startswith("/")
+
+
+def _fetch_ref(dataset: CachedDataset) -> str | None:
+    if FOUNDRY_RID.fullmatch(dataset.key):
+        return dataset.key
+    if dataset.path and dataset.path.startswith("/"):
+        return dataset.path
+    return None
+
+
+def _fetch_into(
+    cache: SchemaCache, fetcher: SchemaFetcher, ref: str, decision: GuardDecision, *, path: str | None = None
+) -> bool:
+    """Fetch ``ref`` into the cache; a failure is remembered so it is not retried at once."""
+    try:
+        fetched = fetcher.fetch(ref)
+    except Exception:  # noqa: BLE001 - the guard fails open
+        fetched = None
+    if fetched is None:
+        if not getattr(fetcher, "skipped", False):
+            # Out of time is not a failure of this ref; it is tried on the next call.
+            cache.record_failure(ref)
+            decision.cache_changed = True
+        return False
+    decision.cache_changed = True
+    if fetched.path is None:
+        fetched.path = path or (ref if ref.startswith("/") else None)
+    cache.add(fetched)
+    decision.fetched.append(fetched.key)
+    return True
 
 
 _STAR_COLUMN_EXAMPLES = 12

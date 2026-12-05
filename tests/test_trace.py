@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,8 @@ from querypilot.trace.schema_cache import (
 from querypilot.trace.tools import (
     FOUNDRY_SCHEMA_TOOL,
     FOUNDRY_SQL_TOOL,
+    ONTOLOGY_OBJECTS_TOOL,
+    ONTOLOGY_SQL_TOOL,
     ToolRegistry,
     parse_tool_spec,
 )
@@ -427,7 +430,9 @@ def test_install_and_uninstall_preserve_other_hooks(tmp_path) -> None:
     assert data["model"] == "x"
     pre = data["hooks"]["PreToolUse"]
     assert pre[0] == other and len(pre) == 2
-    assert pre[1]["matcher"] == FOUNDRY_SQL_TOOL
+    matcher = pre[1]["matcher"]
+    for tool in (FOUNDRY_SQL_TOOL, ONTOLOGY_SQL_TOOL, ONTOLOGY_OBJECTS_TOOL, "mcp__bob-lifespeak__ontology-sql"):
+        assert re.fullmatch(matcher, tool), tool
     command = pre[1]["hooks"][0]["command"]
     assert command.startswith("/usr/bin/python3 -m querypilot hooks run pre")
     assert "--guard" in command and "--max-rows 200" in command

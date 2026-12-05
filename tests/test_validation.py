@@ -418,3 +418,45 @@ def test_sql_validator_limits_input_bytes(demo_db_url: str, monkeypatch) -> None
     oversized = qp.validate_sql("SELECT 'é'")
     assert not oversized.valid
     assert oversized.blocked_reason == "SQL exceeds the 10-byte limit."
+
+
+def _spark_validator_schema() -> tuple[SQLValidator, DatabaseSchema]:
+    schema = DatabaseSchema(
+        dialect="spark",
+        tables=[
+            TableSchema(name="deals", columns=[ColumnSchema(name="id", type="STRING"), ColumnSchema(name="tags", type="ARRAY")]),
+            TableSchema(name="pit", columns=[ColumnSchema(name="id", type="STRING")]),
+        ],
+    )
+    config = QueryPilotConfig(dialect="spark", safety_policy=SafetyPolicy(warn_on_select_star=False))
+    return SQLValidator(config), schema
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT d.id FROM deals d LEFT ANTI JOIN pit p ON d.id = p.id",
+        "SELECT d.id FROM deals d LEFT SEMI JOIN pit p ON d.id = p.id",
+        "WITH l AS (SELECT id FROM deals), p AS (SELECT id FROM pit) SELECT l.id FROM l LEFT ANTI JOIN p ON l.id = p.id",
+        "SELECT tag FROM deals LATERAL VIEW explode(tags) x AS tag",
+        "SELECT x.tag, d.id FROM deals d LATERAL VIEW explode(d.tags) x AS tag",
+    ],
+)
+def test_semi_anti_joins_and_lateral_views_resolve(sql: str) -> None:
+    validator, schema = _spark_validator_schema()
+    result = validator.validate(sql, schema)
+    assert not [e for e in result.errors if e.startswith(("Unknown column", "Unknown table qualifier"))], result.errors
+
+
+@pytest.mark.parametrize(
+    ("sql", "error"),
+    [
+        # The anti-joined table is readable only in its ON clause.
+        ("SELECT d.id, p.id FROM deals d LEFT ANTI JOIN pit p ON d.id = p.id", "Unknown table qualifier: p"),
+        ("SELECT d.id FROM deals d LEFT SEMI JOIN pit p ON d.id = p.nope", "Unknown column: nope"),
+        ("SELECT tag, d.nope FROM deals d LATERAL VIEW explode(d.tags) x AS tag", "Unknown column: nope"),
+    ],
+)
+def test_semi_anti_joins_and_lateral_views_still_catch_bad_columns(sql: str, error: str) -> None:
+    validator, schema = _spark_validator_schema()
+    assert error in validator.validate(sql, schema).errors
