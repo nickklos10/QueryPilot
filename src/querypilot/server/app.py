@@ -156,6 +156,8 @@ def create_app(
             "explanation": answer.explanation,
             "validation": _public_validation(generated_sql, answer.validation),
             "execution_time_ms": answer.execution_time_ms,
+            "tier": answer.tier,
+            "escalated": answer.escalated,
             "note": note,
             "data_is_untrusted": True,
         }

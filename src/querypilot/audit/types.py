@@ -38,6 +38,11 @@ class QueryAuditRecord(BaseModel):
     tool_call_id: str | None = None
     # Tool-call context: sequence, failure class, result size, guard decision.
     details: dict = Field(default_factory=dict)
+    # Model cascade: the tier that made the call (generate_sql) or produced the
+    # answer (ask), and for ask whether and why it escalated. None for a plain generator.
+    tier: str | None = None
+    escalated: bool | None = None
+    escalation_reason: str | None = None
 
     @classmethod
     def create(

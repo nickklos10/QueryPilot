@@ -14,7 +14,7 @@ from sqlalchemy.engine import make_url
 from querypilot.audit import AuditMetadata, InMemoryAuditSink
 from querypilot.connectors.base import BaseConnector
 from querypilot.connectors.sqlite import SQLiteConnector, sqlite_database_path
-from querypilot.core.client import QueryPilot
+from querypilot.core.client import QueryPilot, _GenerationRun
 from querypilot.core.types import ValidationResult
 from querypilot.evals.compare import RowsetMatch, compare_rows
 from querypilot.evals.cost import CostTracker, NullCostTracker, TokenUsage
@@ -69,6 +69,14 @@ class CaseResult(BaseModel):
     token_usage: TokenUsage | None = None
     estimated_cost_usd: float | None = None
     cost_known: bool = False
+
+    # Model cascade: the tier that produced the answer (or tried last), whether
+    # the case escalated past the first tier and why, and the cost of each tier
+    # that made calls (None where unknown). Unset for a plain generator.
+    tier: str | None = None
+    escalated: bool = False
+    escalation_reason: str | None = None
+    cost_by_tier: dict[str, float | None] | None = None
 
     tags: list[str] = Field(default_factory=list)
     error: str | None = None
@@ -177,6 +185,22 @@ def _run_question_case(
     # The same generate -> validate -> execute -> repair loop as QueryPilot.ask,
     # so eval numbers measure exactly what users get.
     run = qp._generate_and_run(question)
+    result = _score_question_case(case, qp, comparison, run, timings)
+    if run.attempts is not None and run.attempts.cascade:
+        result.tier = run.tier
+        result.escalated = run.escalated
+        result.escalation_reason = run.escalation_reason
+    return result
+
+
+def _score_question_case(
+    case: BenchmarkCase,
+    qp: QueryPilot,
+    comparison: ComparisonConfig,
+    run: _GenerationRun,
+    timings: StageTimings,
+) -> CaseResult:
+    question = case.question or ""
     timings.generate_ms = run.generate_ms
     timings.validate_ms = run.validate_ms
     timings.repair_ms = run.repair_ms
@@ -417,6 +441,12 @@ def _attach_cost(result: CaseResult, cost_tracker: CostTracker) -> CaseResult:
     calls = call_count() if call_count is not None else None
 
     result.token_usage = usage
+    tier_usage = getattr(cost_tracker, "tier_usage", None)
+    if tier_usage is not None:
+        result.cost_by_tier = {
+            label: tier.estimated_usd if tier is not None else None
+            for label, tier in tier_usage().items()
+        }
     if usage is not None and usage.estimated_usd is not None:
         result.estimated_cost_usd = usage.estimated_usd
         result.cost_known = True

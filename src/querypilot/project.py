@@ -16,6 +16,17 @@ CONFIG_FILENAMES = ("querypilot.yaml", "querypilot.yml", "querypilot.json")
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+class CascadeTierSettings(BaseModel):
+    provider: str
+    model: str | None = None
+    base_url: str | None = None
+    effort: str | None = None
+    thinking: str | None = None
+    max_attempts: int = Field(default=2, ge=1)
+    # Label in answers, audit records and reports (default: provider:model).
+    name: str | None = None
+
+
 class GeneratorSettings(BaseModel):
     # auto picks openai or anthropic from the API keys in the environment, else demo.
     provider: str = "auto"
@@ -25,6 +36,12 @@ class GeneratorSettings(BaseModel):
     # (default | adaptive | off). None keeps the model's own defaults.
     effort: str | None = None
     thinking: str | None = None
+    # Model cascade, cheapest tier first: each tier gets max_attempts tries and
+    # the next is called only when a tier fails on an escalate_on trigger
+    # (no_sql, validation, execution, empty; default: all). When set, the
+    # single-generator fields above are ignored.
+    cascade: list[CascadeTierSettings] | None = None
+    escalate_on: list[str] | None = None
 
 
 class ProjectConfig(BaseModel):
@@ -84,8 +101,17 @@ def resolve_generator_name(provider: str | None) -> str:
 
 
 def build_generator(settings: GeneratorSettings) -> Any:
+    from querypilot.evals.factory import build_cascade
     from querypilot.evals.factory import build_generator as build_named_generator
 
+    if settings.cascade:
+        return build_cascade(
+            [tier.model_dump() for tier in settings.cascade],
+            escalate_on=settings.escalate_on,
+            base_url=settings.base_url,
+        )
+    if settings.escalate_on is not None:
+        raise ValueError("generator.escalate_on applies only with generator.cascade.")
     name = resolve_generator_name(settings.provider)
     return build_named_generator(
         name,

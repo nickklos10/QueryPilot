@@ -579,6 +579,16 @@ def _add_eval_run_args(parser: argparse.ArgumentParser) -> None:
         help="Anthropic only: thinking mode (default: the model's own).",
     )
     parser.add_argument(
+        "--cascade",
+        default=None,
+        metavar="TIERS",
+        help=(
+            "Evaluate a model cascade instead of --generator: tiers joined by '>', cheapest "
+            "first, e.g. anthropic:claude-haiku-5-5>anthropic:claude-sonnet-5-5 "
+            "(2 attempts per tier)."
+        ),
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -642,23 +652,31 @@ def _eval_run(args: argparse.Namespace) -> int:
         build_cost_tracker_factory,
         build_generator,
         build_qp_factory,
+        cost_tracker_factory_for,
     )
     from querypilot.evals.report import render_terminal, write_json
     from querypilot.evals.suite_runner import run_suite
 
     suite = _load_runnable_suite(args)
 
+    generator_name = args.generator
+    model_name = args.model
     try:
-        generator = build_generator(
-            args.generator,
-            model=args.model,
-            base_url=args.base_url,
-            effort=args.effort,
-            thinking=args.thinking,
-        )
+        if args.cascade:
+            generator = _cascade_from_arg(args)
+            generator_name, model_name = "cascade", generator.model
+            tracker_factory = cost_tracker_factory_for(generator)
+        else:
+            generator = build_generator(
+                args.generator,
+                model=args.model,
+                base_url=args.base_url,
+                effort=args.effort,
+                thinking=args.thinking,
+            )
+            tracker_factory = build_cost_tracker_factory(args.generator)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    tracker_factory = build_cost_tracker_factory(args.generator)
     qp_factory = build_qp_factory(
         database_url=args.database_url or suite.fixture_db or "",
         dialect=args.dialect,
@@ -672,8 +690,8 @@ def _eval_run(args: argparse.Namespace) -> int:
         qp_factory=qp_factory,
         cost_tracker_factory=tracker_factory,
         max_workers=args.workers,
-        generator_name=args.generator,
-        model_name=args.model,
+        generator_name=generator_name,
+        model_name=model_name,
         database_url=args.database_url,
     )
 
@@ -682,6 +700,28 @@ def _eval_run(args: argparse.Namespace) -> int:
 
     print(render_terminal(report, color=not args.no_color))
     return 0
+
+
+def _cascade_from_arg(args: argparse.Namespace):
+    from querypilot.evals.matrix import (
+        CascadeSpec,
+        MatrixError,
+        build_spec_generator,
+        parse_generator_specs,
+    )
+
+    if args.model or args.effort or args.thinking:
+        raise ValueError(
+            "--model, --effort and --thinking don't combine with --cascade; "
+            "set them per tier, e.g. anthropic:claude-haiku-5-5@nothink>anthropic:claude-sonnet-5-5."
+        )
+    try:
+        specs = parse_generator_specs(args.cascade)
+    except MatrixError as exc:
+        raise ValueError(str(exc)) from exc
+    if len(specs) != 1 or not isinstance(specs[0], CascadeSpec):
+        raise ValueError("--cascade takes one cascade: two or more tiers joined by '>'.")
+    return build_spec_generator(specs[0], args.base_url)
 
 
 def _load_runnable_suite(args: argparse.Namespace, *, per_db_dirs: bool = False):

@@ -266,6 +266,80 @@ class AnthropicCostTracker(_CapturingTracker):
     _namespace_path = ("messages",)
 
 
+class CascadeCostTracker:
+    """Cost tracker for a ``CascadeSQLGenerator``: one tracker per tier, summed.
+
+    Each tier's calls are priced at that tier's model, and ``tier_usage``
+    splits the case's usage by tier. Two tiers sharing one SDK client cannot
+    be told apart (their calls land in one capture), so the cost is reported
+    as unknown rather than attributed to the wrong model.
+    """
+
+    def __init__(self, trackers: list[tuple[str, Any]]) -> None:
+        self._trackers = trackers
+        self._shared_client = False
+
+    def wrap(self, generator: Any) -> Any:
+        tiers = getattr(generator, "tiers", ())
+        clients = [getattr(tier.generator, "client", None) for tier in tiers]
+        present = [id(client) for client in clients if client is not None]
+        self._shared_client = len(present) != len(set(present))
+        for (_, tracker), tier in zip(self._trackers, tiers):
+            tracker.wrap(tier.generator)
+        return generator
+
+    def restore(self) -> None:
+        for _, tracker in self._trackers:
+            tracker.restore()
+
+    def reset(self) -> None:
+        for _, tracker in self._trackers:
+            tracker.reset()
+
+    def call_count(self) -> int | None:
+        counts = [_call_count(tracker) for _, tracker in self._trackers]
+        return None if any(count is None for count in counts) else sum(counts)  # type: ignore[misc]
+
+    def last_usage(self) -> TokenUsage | None:
+        return None
+
+    def tier_usage(self) -> dict[str, TokenUsage | None]:
+        """Usage per tier for tiers that made calls; ``None`` where it is unknown."""
+        usage: dict[str, TokenUsage | None] = {}
+        for label, tracker in self._trackers:
+            calls = _call_count(tracker)
+            if calls == 0:
+                continue
+            case_usage = getattr(tracker, "case_usage", None)
+            tier = case_usage() if case_usage is not None else None
+            if tier is not None and self._shared_client:
+                tier = tier.model_copy(update={"estimated_usd": None})
+            usage[label] = tier
+        return usage
+
+    def case_usage(self) -> TokenUsage | None:
+        tiers = self.tier_usage()
+        if not tiers:
+            return None
+        known = [usage for usage in tiers.values() if usage is not None]
+        prompt = sum(usage.prompt_tokens for usage in known)
+        completion = sum(usage.completion_tokens for usage in known)
+        complete = len(known) == len(tiers) and all(u.estimated_usd is not None for u in known)
+        return TokenUsage(
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            total_tokens=prompt + completion,
+            model=" > ".join(label for label, _ in self._trackers),
+            estimated_usd=round(sum(u.estimated_usd or 0.0 for u in known), 6) if complete else None,
+            calls=self.call_count(),
+        )
+
+
+def _call_count(tracker: Any) -> int | None:
+    count = getattr(tracker, "call_count", None)
+    return count() if callable(count) else None
+
+
 # Unknown-model names already warned about, so the warning fires once per model
 # rather than once per priced request.
 _WARNED_UNKNOWN_MODELS: set[str] = set()

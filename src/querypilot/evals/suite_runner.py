@@ -5,6 +5,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -70,6 +71,14 @@ class SuiteReport(BaseModel):
     cost_unknown_cases: int = 0
     cost_per_correct_usd: float | None = None
     correct_per_dollar: float | None = None
+
+    # Model cascade (None for a plain generator): the share of question cases
+    # escalated past the first tier, answers per tier, escalations by trigger,
+    # and cost per tier (None for a tier whose cost is unknown in any case).
+    escalation_rate: float | None = None
+    answers_by_tier: dict[str, int] | None = None
+    escalation_reasons: dict[str, int] | None = None
+    cost_by_tier: dict[str, float | None] | None = None
 
     tag_rollups: dict[str, TagRollup] = Field(default_factory=dict)
     failure_breakdown: dict[str, int] = Field(default_factory=dict)
@@ -201,6 +210,8 @@ def _build_report(
         cost_unknown_cases=cost_unknown_cases,
     )
 
+    cascade = _cascade_stats(results)
+
     tag_rollups = _build_tag_rollups(results)
     failure_breakdown = _build_failure_breakdown(results)
     threshold_violations = _check_thresholds(
@@ -244,12 +255,40 @@ def _build_report(
         cost_unknown_cases=cost_unknown_cases,
         cost_per_correct_usd=cost_per_correct,
         correct_per_dollar=correct_per_dollar,
+        **cascade,
         tag_rollups=tag_rollups,
         failure_breakdown=failure_breakdown,
         thresholds=suite.thresholds,
         threshold_violations=threshold_violations,
         case_results=results,
     )
+
+
+def _cascade_stats(results: list[CaseResult]) -> dict[str, Any]:
+    """Escalation rate, answers and cost per tier; empty when no case ran a cascade."""
+    cascade_cases = [r for r in results if r.tier is not None]
+    if not cascade_cases:
+        return {}
+    answers: dict[str, int] = {}
+    reasons: dict[str, int] = {}
+    for result in cascade_cases:
+        if result.tier is not None and result.execution_passed:
+            answers[result.tier] = answers.get(result.tier, 0) + 1
+        if result.escalation_reason:
+            reasons[result.escalation_reason] = reasons.get(result.escalation_reason, 0) + 1
+    costs: dict[str, float | None] = {}
+    for result in results:
+        for label, cost in (result.cost_by_tier or {}).items():
+            if label in costs and costs[label] is None:
+                continue
+            costs[label] = None if cost is None else round((costs.get(label) or 0.0) + cost, 6)
+    escalated = sum(1 for r in cascade_cases if r.escalated)
+    return {
+        "escalation_rate": escalated / len(cascade_cases),
+        "answers_by_tier": answers,
+        "escalation_reasons": reasons,
+        "cost_by_tier": costs or None,
+    }
 
 
 def _cost_per_correct(

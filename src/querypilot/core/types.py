@@ -144,3 +144,9 @@ class QueryPilotAnswer(BaseModel):
     validation: ValidationResult
     execution_time_ms: int
     access_policy: dict = Field(default_factory=dict)
+    # Model cascade (CascadeSQLGenerator): the tier that produced the answer,
+    # whether the question was escalated past the first tier, and why. None
+    # and False for a plain generator.
+    tier: str | None = None
+    escalated: bool = False
+    escalation_reason: str | None = None

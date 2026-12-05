@@ -42,6 +42,7 @@ from querypilot.core.types import (
 )
 from querypilot.execution.formatter import explain_result
 from querypilot.execution.runner import execute
+from querypilot.generation.cascade import AttemptPlan, start_attempts
 from querypilot.generation.sql_generator import DemoSQLGenerator, SQLGenerator
 from querypilot.schema.enrich import enrich_schema
 from querypilot.schema.pruning import prune_schema, visible_schema
@@ -331,6 +332,7 @@ class QueryPilot:
                 executed=False,
                 access_policy=run.validation.access_policy if run.validation else {},
                 error=run.audit_error or run.error,
+                **_tier_fields(run),
             )
             raise ValueError(run.error or "SQL validation failed: unknown validation error")
 
@@ -349,6 +351,7 @@ class QueryPilot:
             row_count=result.row_count,
             execution_time_ms=result.execution_time_ms,
             access_policy=validation.access_policy,
+            **_tier_fields(run),
         )
         return QueryPilotAnswer(
             audit_id=record.audit_id,
@@ -360,49 +363,69 @@ class QueryPilot:
             validation=validation,
             execution_time_ms=result.execution_time_ms,
             access_policy=validation.access_policy,
+            tier=run.tier,
+            escalated=run.escalated,
+            escalation_reason=run.escalation_reason,
         )
 
     def _generate_and_run(self, question: str) -> _GenerationRun:
         """The generate -> validate -> execute -> repair loop shared by ``ask`` and evals.
 
         Validation and recoverable database errors are reported on the run
-        along with the outcome and per-stage timings.
+        along with the outcome and per-stage timings. The attempt plan
+        (``generation.cascade.start_attempts``) sets the attempt budget and, for
+        a ``CascadeSQLGenerator``, moves to the next tier when a tier's budget
+        runs out on one of its escalation triggers.
         """
         run = _GenerationRun()
-        max_attempts = self.config.max_generation_attempts
-        can_repair = callable(getattr(self.generator, "repair", None))
+        attempts = start_attempts(self.generator, self.config.max_generation_attempts)
+        run.attempts = attempts
         require_size(question, MAX_QUESTION_BYTES, "Question")
         context = self.schema_for_prompt(question)
         hint_schema = self.visible_schema()
 
         started = time.perf_counter()
-        generated = self.generate_sql(question, schema=context)
+        generated = self._generate(question, context, attempts)
         run.generate_ms = _elapsed_ms(started)
         run.generated = generated
-        attempts = 1
         reviewed_empty = False
+        expanded = False
         # A valid query that returned no rows, kept in case a later attempt fails.
-        empty_fallback: tuple[GeneratedSQL, ValidationResult, QueryResult] | None = None
+        empty_fallback: tuple[GeneratedSQL, ValidationResult, QueryResult, str | None] | None = None
+
+        def escalate(reason: str) -> bool:
+            nonlocal generated, reviewed_empty
+            if not attempts.escalate(reason):
+                return False
+            # The next tier starts afresh: it gets its own empty-result review.
+            reviewed_empty = False
+            started = time.perf_counter()
+            generated = self._generate(question, context, attempts)
+            run.generate_ms += _elapsed_ms(started)
+            run.generated = generated
+            return True
 
         while True:
-            if generated.sql is None and attempts < max_attempts and self._schema_was_pruned(context):
-                # The model could not answer from the pruned schema (often a table the
-                # question names only indirectly): retry once with a much larger context.
-                context = self.schema_for_prompt(
-                    question, token_budget=self.config.schema_token_budget * _EXPANDED_BUDGET_FACTOR
-                )
-                started = time.perf_counter()
-                generated = self.generate_sql(question, schema=context)
-                run.generate_ms += _elapsed_ms(started)
-                run.generated = generated
-                run.repair_attempts += 1
-                attempts += 1
-                continue
             if generated.sql is None:
+                if attempts.has_attempts and not expanded and self._schema_was_pruned(context):
+                    # The model could not answer from the pruned schema (often a table the
+                    # question names only indirectly): retry once with a much larger context.
+                    expanded = True
+                    context = self.schema_for_prompt(
+                        question, token_budget=self.config.schema_token_budget * _EXPANDED_BUDGET_FACTOR
+                    )
+                    started = time.perf_counter()
+                    generated = self._generate(question, context, attempts)
+                    run.generate_ms += _elapsed_ms(started)
+                    run.generated = generated
+                    run.repair_attempts += 1
+                    continue
                 details = "; ".join(clean_error(e) for e in generated.errors) or "no SQL was returned"
-                if run.failure is None:
+                if run.failure is None or run.failure == "generation":
                     run.failure = "generation"
                     run.error = f"Could not generate SQL: {details}"
+                if escalate("no_sql"):
+                    continue
                 break
 
             sql = generated.sql
@@ -442,22 +465,31 @@ class QueryPilot:
                     outcome = "execution"
                 else:
                     run.execute_ms += _elapsed_ms(started)
-                    if result.row_count > 0 or reviewed_empty or not can_repair or attempts >= max_attempts:
-                        run.succeed(generated, validation, result)
+                    if result.row_count > 0:
+                        run.succeed(generated, validation, result, tier=attempts.label)
                         return run
-                    empty_fallback = (generated, validation, result)
+                    if reviewed_empty or not attempts.can_repair:
+                        empty_fallback = (generated, validation, result, attempts.label)
+                        run.failure, run.error, run.audit_error = None, None, None
+                        if escalate("empty"):
+                            continue
+                        run.succeed(generated, validation, result, tier=attempts.label)
+                        return run
+                    empty_fallback = (generated, validation, result, attempts.label)
                     run.failure, run.error, run.audit_error = None, None, None
                     reviewed_empty = True
                     feedback = [EMPTY_RESULT_FEEDBACK]
                     outcome = "empty"
 
             run.feedback.append(feedback)
-            if not can_repair or attempts >= max_attempts:
+            if not attempts.can_repair:
+                if escalate(outcome):
+                    continue
                 break
 
             started = time.perf_counter()
             with self._generation_budget.reserve():
-                generated = self.generator.repair(  # type: ignore[attr-defined]
+                generated = attempts.repair(
                     question,
                     context,
                     self.config.max_rows,
@@ -466,16 +498,35 @@ class QueryPilot:
                 )
             run.repair_ms += _elapsed_ms(started)
             run.repair_attempts += 1
-            attempts += 1
             run.generated = generated
             if outcome == "empty" and generated.sql is not None and _same_sql(
                 generated.sql, (sql, validation.rewritten_sql), self.config.dialect
             ):
+                # The model stands by its empty result.
+                if escalate("empty"):
+                    continue
                 break
 
         if empty_fallback is not None:
-            run.succeed(*empty_fallback)
+            *answer, tier = empty_fallback
+            run.succeed(*answer, tier=tier)
+        else:
+            run.tier = attempts.label
         return run
+
+    def _generate(self, question: str, context: DatabaseSchema, attempts: AttemptPlan) -> GeneratedSQL:
+        """One ``generate`` call from the attempt plan's current tier, audited like ``generate_sql``."""
+        with self._generation_budget.reserve():
+            generated = attempts.generate(question, context, self.config.max_rows)
+        self._write_audit_record(
+            operation="generate_sql",
+            question=question,
+            sql=generated.sql,
+            error="; ".join(generated.errors) if generated.errors else None,
+            executed=generated.sql is not None,
+            tier=attempts.label,
+        )
+        return generated
 
     def _schema_was_pruned(self, context: DatabaseSchema) -> bool:
         return len(context.tables) < len(self.visible_schema().tables)
@@ -603,10 +654,28 @@ class _GenerationRun:
     validate_ms: int = 0
     repair_ms: int = 0
     execute_ms: int = 0
+    attempts: AttemptPlan | None = None
+    # The cascade tier that produced the answer (or tried last, on failure);
+    # None for a plain generator.
+    tier: str | None = None
+
+    @property
+    def escalated(self) -> bool:
+        return bool(self.attempts and self.attempts.escalated)
+
+    @property
+    def escalation_reason(self) -> str | None:
+        return self.attempts.escalation_reason if self.attempts else None
 
     def succeed(
-        self, generated: GeneratedSQL, validation: ValidationResult, result: QueryResult
+        self,
+        generated: GeneratedSQL,
+        validation: ValidationResult,
+        result: QueryResult,
+        *,
+        tier: str | None = None,
     ) -> None:
+        self.tier = tier
         self.generated = generated
         self.sql = generated.sql
         self.validation = validation
@@ -629,6 +698,17 @@ def _repair_validation(validation: ValidationResult, feedback: list[str]) -> Val
             "access_policy": {},
         }
     )
+
+
+def _tier_fields(run: _GenerationRun) -> dict[str, Any]:
+    """Cascade fields for the ``ask`` audit record (empty for a plain generator)."""
+    if run.attempts is None or not run.attempts.cascade:
+        return {}
+    return {
+        "tier": run.tier,
+        "escalated": run.escalated,
+        "escalation_reason": run.escalation_reason,
+    }
 
 
 def _elapsed_ms(started: float) -> int:

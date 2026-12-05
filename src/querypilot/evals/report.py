@@ -184,7 +184,25 @@ def _latency_cost_lines(report: SuiteReport) -> list[str]:
         ),
         f"  estimated cost        ${report.estimated_cost_usd:.4f}",
         f"  cost per correct      {_cost_per_correct_text(report)}",
+        *_cascade_lines(report),
     ]
+
+
+def _cascade_lines(report: SuiteReport) -> list[str]:
+    if report.escalation_rate is None:
+        return []
+    lines = [f"  escalation rate       {report.escalation_rate * 100:.1f}%"]
+    if report.escalation_reasons:
+        reasons = ", ".join(f"{k}={v}" for k, v in sorted(report.escalation_reasons.items()))
+        lines.append(f"  escalated on          {reasons}")
+    tiers = list(report.cost_by_tier or {})
+    tiers += [t for t in (report.answers_by_tier or {}) if t not in tiers]
+    for tier in tiers:
+        answered = (report.answers_by_tier or {}).get(tier, 0)
+        cost = (report.cost_by_tier or {}).get(tier, 0.0)
+        cost_text = "unknown" if cost is None else f"${cost:.4f}"
+        lines.append(f"  tier {tier:<30} {cost_text}, {answered} answered")
+    return lines
 
 
 def _cost_per_correct_text(report: SuiteReport) -> str:
