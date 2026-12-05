@@ -62,16 +62,24 @@ jobs:
       - name: Install package
         run: pip install -e ".[eval,anthropic]"
 
-      - name: Require the API key
+      # Without the secret the run is skipped with a warning (and fails when started by hand).
+      - name: Check for the API key
+        id: key
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             echo "::error::Set the ANTHROPIC_API_KEY repository secret to run the model eval."
             exit 1
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::ANTHROPIC_API_KEY is not set: the model eval was skipped."
           fi
 
       - name: Run SaaSPulse
+        if: steps.key.outputs.present == 'true'
         shell: bash # with pipefail, so tee keeps the exit code
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -89,6 +97,7 @@ jobs:
       # baseline is committed (.eval/model-<name>.json), stay within 5 points of it:
       # model runs vary, so cases that flip are listed rather than failed.
       - name: Check against the baseline
+        if: steps.key.outputs.present == 'true'
         shell: bash # with pipefail, so tee keeps the exit code
         run: |
           baseline=".eval/model-${{ matrix.name }}.json"
@@ -101,7 +110,7 @@ jobs:
           querypilot eval check "$@" | tee "check-${{ matrix.name }}.txt"
 
       - name: Publish the summary
-        if: always()
+        if: always() && steps.key.outputs.present == 'true'
         run: |
           {
             echo "## SaaSPulse — ${{ matrix.name }}"
@@ -112,7 +121,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload report
-        if: always()
+        if: always() && steps.key.outputs.present == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: eval-model-${{ matrix.name }}

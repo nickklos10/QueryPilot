@@ -52,9 +52,11 @@ def test_explain_io_gives_a_byte_estimate_per_table(connector: SQLAlchemyConnect
 def test_introspection_knows_the_connections_catalog(connector: SQLAlchemyConnector) -> None:
     schema = connector.get_schema()
     assert schema.default_catalog == "tpch"
+    # The URL names tpch/tiny, so its tables are the connection's defaults: no catalog or schema.
     nation = schema.get_table("tpch.tiny.nation")
-    assert nation is not None and nation.catalog is None and nation.schema_name == "tiny"
+    assert nation is not None and nation.catalog is None and nation.schema_name is None
     assert schema.get_table("nation") is nation
+    assert schema.get_table("other.tiny.nation") is None
 
 
 def test_three_part_names_validate_and_run() -> None:
