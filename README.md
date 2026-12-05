@@ -424,6 +424,29 @@ You can also build a cascade in code with `CascadeSQLGenerator([CascadeTier(chea
 
 To measure a cascade against a single model, use `eval run --cascade anthropic:claude-haiku-5-5>anthropic:claude-sonnet-5-5`, or add the same `>` form as an `eval matrix` entry. The report shows the escalation rate, the escalations by trigger, and the cost and answer count for each tier.
 
+### Metrics layer
+
+Named metrics turn the model's job from writing joins into picking a metric and its dimensions, which small models do reliably. Define them in `querypilot.yaml`, in your database's dialect:
+
+```yaml
+metrics:
+  revenue:
+    description: Paid invoice revenue in dollars
+    sql: SUM(invoices.amount_cents) / 100.0
+    table: invoices
+    filters: ["invoices.status = 'paid'"]
+    dimensions: [accounts.segment, invoices.paid_at]
+    time_dimension: invoices.paid_at
+```
+
+- **Routing in `ask`:** the metric definitions go into the cached prompt block after the schema. The model answers in one call: either a metric request (`{"metric": {"name": "revenue", "dimensions": ["accounts.segment"], "filters": [...], "time_grain": "month", "limit": 10}}`) or, when no metric fits, the SQL itself. A request that names an unknown metric or dimension goes back to the model with the valid options. Answers, `ask` audit records, eval cases and the FastAPI `/ask` response carry `metric`.
+- **Compiler:** `querypilot.metrics.compile_metric` turns a request into one SELECT for the target dialect with sqlglot. It joins dimension tables by following foreign keys from the introspected schema, and it refuses a join that would repeat the metric table's rows (one-to-many), since that would inflate the aggregate. Time grains are `day`, `week`, `month`, `quarter` and `year`. Filters are structured (`=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `between`, `is null`, `is not null`), and values are quoted by the compiler.
+- **Same checks as raw SQL:** compiled SQL goes through the validator, the access policy (row filters, blocked columns, masking) and execution like any other query. Metrics that read a table the caller can't see are hidden from the prompt and the tools.
+- **Tools:** with metrics configured, the toolkit and the MCP server add `list_metrics` and `query_metric` (both read-only).
+- **SDK:** `QueryPilot.connect(url, metrics={...})`, `qp.compile_metric({...})` and `qp.query_metric({...})`.
+- **Drafting:** `querypilot metrics init` drafts definitions from the verified store's most frequent aggregations: shared conditions become filters, and grouped or filtered columns become dimensions. Review the draft before pasting it in. `querypilot metrics list` checks that every metric and dimension compiles against the database.
+- **Evals:** a suite can carry its own `metrics:` section, or pass `eval run --metrics querypilot.yaml`. The report shows how many questions were answered through a metric and how many of those were correct.
+
 ### Verified queries
 
 Questions your team has already answered correctly don't need a model. A verified query store keeps approved question/SQL pairs in a SQLite file:

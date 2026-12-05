@@ -192,6 +192,17 @@ def _latency_cost_lines(report: SuiteReport) -> list[str]:
         f"  cost per correct      {_cost_per_correct_text(report)}",
         *_cascade_lines(report),
         *_verified_lines(report),
+        *_metric_lines(report),
+    ]
+
+
+def _metric_lines(report: SuiteReport) -> list[str]:
+    if report.metric_answers is None:
+        return []
+    rate = "" if report.metric_answer_rate is None else f"{report.metric_answer_rate * 100:.1f}% of questions, "
+    return [
+        (f"  metrics layer         {report.metric_answers} answered through a metric "
+        f"({rate}{report.metric_correct} correct)")
     ]
 
 

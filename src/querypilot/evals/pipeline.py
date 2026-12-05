@@ -83,6 +83,8 @@ class CaseResult(BaseModel):
     # Verified query cache: True when the case was answered from an approved
     # entry without a model call; None when the client had no verified store.
     verified_hit: bool | None = None
+    # The named metric the answer was compiled from (metrics layer), if any.
+    metric: str | None = None
 
     tags: list[str] = Field(default_factory=list)
     error: str | None = None
@@ -195,6 +197,7 @@ def _run_question_case(
     result.deterministic_repairs = run.deterministic_repairs
     if qp.verified is not None:
         result.verified_hit = run.verified_id is not None
+    result.metric = run.metric
     if run.attempts is not None and run.attempts.cascade:
         result.tier = run.tier
         result.escalated = run.escalated

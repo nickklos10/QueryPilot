@@ -45,6 +45,8 @@ class QueryAuditRecord(BaseModel):
     escalation_reason: str | None = None
     # The verified query served (ask) or turned down (verified_query) for the question.
     verified_id: int | None = None
+    # The named metric the SQL was compiled from (ask), if any.
+    metric: str | None = None
 
     @classmethod
     def create(

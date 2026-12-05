@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from querypilot.access import AccessPolicy
+from querypilot.core.types import MetricDefinition
 
 CONFIG_FILENAMES = ("querypilot.yaml", "querypilot.yml", "querypilot.json")
 
@@ -67,6 +68,8 @@ class ProjectConfig(BaseModel):
     access_policy: AccessPolicy | None = None
     generator: GeneratorSettings = Field(default_factory=GeneratorSettings)
     verified: VerifiedSettings = Field(default_factory=VerifiedSettings)
+    # Named metrics the model can choose instead of writing SQL (see README "Metrics layer").
+    metrics: dict[str, MetricDefinition] = Field(default_factory=dict)
 
 
 def find_config(start: str | Path | None = None) -> Path | None:
@@ -154,6 +157,8 @@ def connect_project(config: ProjectConfig, **overrides: Any):
         raise ValueError("No database URL: set database_url in querypilot.yaml, pass --db, or set QUERYPILOT_DATABASE_URL.")
     if "generator" not in kwargs:
         kwargs["generator"] = build_generator(config.generator)
+    if "metrics" not in kwargs and config.metrics:
+        kwargs["metrics"] = config.metrics
     if "verified" not in kwargs and config.verified.path:
         kwargs["verified"] = config.verified.path
         kwargs.setdefault("verified_examples", config.verified.examples)

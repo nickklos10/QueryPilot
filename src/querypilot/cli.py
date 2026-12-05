@@ -147,6 +147,10 @@ def main(argv: list[str] | None = None) -> int:
 
     add_verified_parser(subparsers)
 
+    from querypilot.metrics.cli import add_metrics_parser
+
+    add_metrics_parser(subparsers)
+
     eval_parser = subparsers.add_parser("eval", help="Eval-driven SQL reliability harness.")
     eval_subparsers = eval_parser.add_subparsers(dest="eval_command", required=True)
 
@@ -231,6 +235,10 @@ def main(argv: list[str] | None = None) -> int:
         from querypilot.trace.cli import run_hooks
 
         return run_hooks(args)
+    if args.command == "metrics":
+        from querypilot.metrics.cli import run_metrics
+
+        return run_metrics(args)
     if args.command == "verified":
         from querypilot.verified.cli import run_verified
 
@@ -618,6 +626,15 @@ def _add_eval_run_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--metrics",
+        default=None,
+        metavar="PATH",
+        help=(
+            "YAML or JSON file with named metrics (a querypilot.yaml works: its metrics: section "
+            "is read). Overrides the suite's own metrics:."
+        ),
+    )
+    parser.add_argument(
         "--verified-examples",
         type=int,
         default=0,
@@ -730,6 +747,7 @@ def _eval_run(args: argparse.Namespace) -> int:
         timeout_seconds=args.timeout_seconds,
         verified=verified,
         verified_examples=args.verified_examples,
+        metrics=_load_metrics(args.metrics) if args.metrics else suite.metrics,
     )
 
     report = run_suite(
@@ -747,6 +765,21 @@ def _eval_run(args: argparse.Namespace) -> int:
 
     print(render_terminal(report, color=not args.no_color))
     return 0
+
+
+def _load_metrics(path: str):
+    from querypilot.project import load_project_config
+
+    target = Path(path)
+    if not target.is_file():
+        raise SystemExit(f"Metrics file not found: {target}")
+    try:
+        config = load_project_config(target)
+    except (ValueError, ImportError) as exc:
+        raise SystemExit(f"Invalid metrics file {target}: {exc}") from exc
+    if not config.metrics:
+        raise SystemExit(f"No metrics: section in {target}.")
+    return config.metrics
 
 
 def _cascade_from_arg(args: argparse.Namespace):

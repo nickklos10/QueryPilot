@@ -98,6 +98,12 @@ class SuiteReport(BaseModel):
     avg_verified_answer_ms: int | None = None
     avg_generated_answer_ms: int | None = None
 
+    # Metrics layer (None when no case was answered through a metric): question
+    # cases answered by a named metric, their share, and how many of them were correct.
+    metric_answers: int | None = None
+    metric_answer_rate: float | None = None
+    metric_correct: int | None = None
+
     tag_rollups: dict[str, TagRollup] = Field(default_factory=dict)
     failure_breakdown: dict[str, int] = Field(default_factory=dict)
     thresholds: SuiteThresholds
@@ -231,6 +237,7 @@ def _build_report(
 
     cascade = _cascade_stats(results)
     verified = _verified_stats(results)
+    metric = _metric_stats(results)
 
     tag_rollups = _build_tag_rollups(results)
     failure_breakdown = _build_failure_breakdown(results)
@@ -279,6 +286,7 @@ def _build_report(
         correct_per_dollar=correct_per_dollar,
         **cascade,
         **verified,
+        **metric,
         tag_rollups=tag_rollups,
         failure_breakdown=failure_breakdown,
         thresholds=suite.thresholds,
@@ -345,6 +353,19 @@ def _verified_stats(results: list[CaseResult]) -> dict[str, Any]:
         "verified_hit_rate": len(hits) / len(checked),
         "avg_verified_answer_ms": _avg_answer_ms(hits),
         "avg_generated_answer_ms": _avg_answer_ms(misses),
+    }
+
+
+def _metric_stats(results: list[CaseResult]) -> dict[str, Any]:
+    """Answers through named metrics; empty when no case used one."""
+    answered = [r for r in results if r.metric is not None]
+    if not answered:
+        return {}
+    questions = [r for r in results if r.question is not None]
+    return {
+        "metric_answers": len(answered),
+        "metric_answer_rate": len(answered) / len(questions) if questions else None,
+        "metric_correct": sum(1 for r in answered if r.correctness_passed),
     }
 
 
