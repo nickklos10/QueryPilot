@@ -256,6 +256,22 @@ _THINKS_BY_DEFAULT = (
     "claude-sonnet-5",
     "claude-haiku-5",
 )
+# Families that take structured outputs (``output_config.format``): the answer is
+# then always JSON matching the schema, never prose around it.
+_STRUCTURED_OUTPUTS = (
+    "claude-fable",
+    "claude-mythos",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-opus-4-5",
+    "claude-sonnet-4-6",
+    "claude-sonnet-4-5",
+    "claude-haiku-4-5",
+)
 # Families that reject every way of turning thinking off (lower effort instead).
 _CANNOT_DISABLE = ("claude-fable", "claude-mythos", "claude-opus-5-5")
 # Families that turn thinking off with ``between_tools`` (``disabled`` is a 400).
@@ -294,6 +310,7 @@ class AnthropicSQLGenerator:
         self._thinking_param = _thinking_param(model, mode, effort)
         self.thinks = mode == "adaptive" or (mode == "default" and _in_family(model, _THINKS_BY_DEFAULT))
         self.max_tokens = max_tokens or (THINKING_MAX_TOKENS if self.thinks else SQL_MAX_TOKENS)
+        self.structured = _in_family(model, _STRUCTURED_OUTPUTS)
         self.client = client or _default_anthropic_client()
 
     def generate(self, question: str, schema: DatabaseSchema, max_rows: int) -> GeneratedSQL:
@@ -337,8 +354,14 @@ class AnthropicSQLGenerator:
         }
         if self._thinking_param is not None:
             request["thinking"] = self._thinking_param
+        output_config: dict[str, Any] = {}
         if self.effort is not None:
-            request["output_config"] = {"effort": self.effort}
+            output_config["effort"] = self.effort
+        if self.structured:
+            schema = METRIC_JSON_SCHEMA if prompt.metrics else SQL_JSON_SCHEMA
+            output_config["format"] = {"type": "json_schema", "schema": schema["schema"]}
+        if output_config:
+            request["output_config"] = output_config
         message = self.client.messages.create(**request)
 
         stop_reason = getattr(message, "stop_reason", None)
@@ -433,11 +456,15 @@ def _generated_from_text(question: str, text: str) -> GeneratedSQL:
     try:
         payload = json.loads(_strip_code_fence(text))
     except json.JSONDecodeError as exc:
-        return GeneratedSQL(
-            question=question,
-            sql=None,
-            errors=[f"LLM response was not valid JSON: {exc}"],
-        )
+        # A model without structured outputs may put a sentence or a code fence
+        # around the JSON; use the object it wrote.
+        payload = _embedded_json(text)
+        if payload is None:
+            return GeneratedSQL(
+                question=question,
+                sql=None,
+                errors=[f"LLM response was not valid JSON: {exc}"],
+            )
 
     if not isinstance(payload, dict):
         return GeneratedSQL(question=question, sql=None, errors=["LLM response was not a JSON object."])
@@ -455,6 +482,19 @@ def _generated_from_text(question: str, text: str) -> GeneratedSQL:
     if not isinstance(sql, str) or not sql.strip():
         return GeneratedSQL(question=question, sql=None, errors=["LLM response did not include SQL."])
     return GeneratedSQL(question=question, sql=sql.strip(), explanation=explanation)
+
+
+def _embedded_json(text: str) -> dict[str, Any] | None:
+    """The first JSON object in ``text`` that has ``sql`` or ``metric``, or None."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", text):
+        try:
+            value, _ = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and ("sql" in value or "metric" in value):
+            return value
+    return None
 
 
 def _strip_code_fence(text: str) -> str:
