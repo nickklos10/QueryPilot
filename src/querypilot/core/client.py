@@ -34,6 +34,7 @@ from querypilot.core.limits import (
 from querypilot.core.types import (
     DatabaseSchema,
     GeneratedSQL,
+    QueryExample,
     QueryPilotAnswer,
     QueryResult,
     SchemaMatch,
@@ -57,6 +58,7 @@ from querypilot.validation.feedback import (
     repair_hints,
 )
 from querypilot.validation.validator import SQLValidator
+from querypilot.verified.store import VerifiedQuery, VerifiedStore
 
 # How much larger the schema context gets when the model cannot answer from a pruned one.
 _EXPANDED_BUDGET_FACTOR = 4
@@ -75,7 +77,12 @@ class QueryPilot:
         generator: SQLGenerator | None = None,
         audit_sink: AuditSink | None = None,
         audit_metadata: AuditMetadata | None = None,
+        *,
+        verified: VerifiedStore | None = None,
+        verified_examples: int = 0,
     ) -> None:
+        if verified_examples < 0:
+            raise ValueError("verified_examples must be 0 or more.")
         self._generation_budget = GenerationBudget()
         self.connector = connector
         self.config = config
@@ -85,6 +92,10 @@ class QueryPilot:
         self.audit_metadata = audit_metadata or AuditMetadata()
         # Shared with with_audit_metadata() copies (sample values are cached per connector).
         self._schema_cache = _SchemaCache()
+        # Approved question/SQL pairs: an exact match is answered without a model
+        # call, and the ``verified_examples`` closest ones go into the prompt.
+        self.verified = verified
+        self.verified_examples = verified_examples
 
     @classmethod
     def connect(
@@ -109,11 +120,19 @@ class QueryPilot:
         sample_values: int = 0,
         schema_token_budget: int = 6000,
         engine_kwargs: dict[str, Any] | None = None,
+        verified: VerifiedStore | str | Path | None = None,
+        verified_examples: int = 0,
     ) -> QueryPilot:
         """Connect to a SQLAlchemy URL or ``Engine``; the SQL dialect is inferred from it unless given.
 
         Drivers for databases other than SQLite and Postgres come from pip extras,
         e.g. ``pip install "querypilot[duckdb]"``.
+
+        ``verified`` is a ``VerifiedStore`` (or the path of its SQLite file):
+        questions that match an approved entry are answered with its SQL, still
+        validated and run under the access policy, without a model call.
+        ``verified_examples`` adds that many similar approved entries to the
+        prompt as few-shot examples (default 0: off).
         """
         resolved_dialect = normalize_dialect(dialect) if dialect else dialect_from_url(database_url)
         config = QueryPilotConfig(
@@ -145,6 +164,8 @@ class QueryPilot:
             generator=generator,
             audit_sink=audit_sink,
             audit_metadata=audit_metadata,
+            verified=VerifiedStore(verified) if isinstance(verified, str | Path) else verified,
+            verified_examples=verified_examples,
         )
 
     @classmethod
@@ -227,8 +248,37 @@ class QueryPilot:
             update={
                 "tables": [self._with_samples(table) for table in pruned.tables],
                 "hints": list(self.config.hints),
+                "examples": self.verified_examples_for(question),
             }
         )
+
+    def verified_examples_for(self, question: str, k: int | None = None) -> list[QueryExample]:
+        """Up to ``k`` (default ``verified_examples``) approved entries closest to ``question``.
+
+        Stale entries count (an example still shows how the question was
+        answered); entries that read a table the access policy hides do not.
+        """
+        limit = self.verified_examples if k is None else k
+        if self.verified is None or limit <= 0:
+            return []
+        visible = self.visible_schema()
+        return [
+            QueryExample(question=entry.question, sql=entry.sql)
+            for entry, _ in self.verified.similar(question, limit)
+            if entry.readable_in(visible)
+        ]
+
+    def find_verified(self, question: str) -> VerifiedQuery | None:
+        """The approved entry that answers ``question`` directly: same normalized question,
+        no table changed since approval, and every table visible to the caller."""
+        if self.verified is None:
+            return None
+        schema = self.get_schema()
+        visible = self.visible_schema()
+        for entry in self.verified.exact(question):
+            if not entry.is_stale(schema) and entry.readable_in(visible):
+                return entry
+        return None
 
     def _with_samples(self, table: TableSchema) -> TableSchema:
         if self.config.sample_values <= 0:
@@ -354,6 +404,7 @@ class QueryPilot:
             row_count=result.row_count,
             execution_time_ms=result.execution_time_ms,
             access_policy=validation.access_policy,
+            verified_id=run.verified_id,
             **_tier_fields(run),
         )
         return QueryPilotAnswer(
@@ -369,6 +420,7 @@ class QueryPilot:
             tier=run.tier,
             escalated=run.escalated,
             escalation_reason=run.escalation_reason,
+            verified_id=run.verified_id,
         )
 
     def _generate_and_run(self, question: str) -> _GenerationRun:
@@ -379,11 +431,17 @@ class QueryPilot:
         (``generation.cascade.start_attempts``) sets the attempt budget and, for
         a ``CascadeSQLGenerator``, moves to the next tier when a tier's budget
         runs out on one of its escalation triggers.
+
+        A question with a verified entry (``find_verified``) is answered with its
+        SQL first; the model is called only if that SQL no longer validates or runs.
         """
+        require_size(question, MAX_QUESTION_BYTES, "Question")
+        served = self._serve_verified(question)
+        if served is not None:
+            return served
         run = _GenerationRun()
         attempts = start_attempts(self.generator, self.config.max_generation_attempts)
         run.attempts = attempts
-        require_size(question, MAX_QUESTION_BYTES, "Question")
         context = self.schema_for_prompt(question)
         hint_schema = self.visible_schema()
 
@@ -541,6 +599,47 @@ class QueryPilot:
             run.tier = attempts.label
         return run
 
+    def _serve_verified(self, question: str) -> _GenerationRun | None:
+        """Answer ``question`` with its verified SQL, or None to fall back to the model.
+
+        The SQL goes through ``validate_sql`` (read-only rules, allowed tables,
+        access policy and row filters) and runs like any other query; an entry
+        that no longer validates or runs is turned down (audited as a
+        ``verified_query`` record) and the question goes to the model.
+        """
+        entry = self.find_verified(question)
+        if entry is None:
+            return None
+        run = _GenerationRun(verified_id=entry.id)
+        started = time.perf_counter()
+        validation = self.validate_sql(entry.sql)
+        run.validate_ms = _elapsed_ms(started)
+        reason: str
+        if validation.valid and validation.rewritten_sql is not None:
+            started = time.perf_counter()
+            try:
+                result = self._execute_validated(validation)
+            except ResultSizeLimitError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - fall back to the model
+                reason = f"SQL execution failed: {clean_db_message(exc)}"
+            else:
+                run.execute_ms = _elapsed_ms(started)
+                generated = GeneratedSQL(question=question, sql=entry.sql)
+                run.succeed(generated, validation, result)
+                return run
+        else:
+            reason = "SQL validation failed: " + "; ".join(clean_error(e) for e in validation.errors)
+        self._write_audit_record(
+            operation="verified_query",
+            question=question,
+            sql=entry.sql,
+            executed=False,
+            error=reason,
+            verified_id=entry.id,
+        )
+        return None
+
     def _generate(self, question: str, context: DatabaseSchema, attempts: AttemptPlan) -> GeneratedSQL:
         """One ``generate`` call from the attempt plan's current tier, audited like ``generate_sql``."""
         with self._generation_budget.reserve():
@@ -597,6 +696,8 @@ class QueryPilot:
             generator=self.generator,
             audit_sink=self.audit_sink,
             audit_metadata=metadata or AuditMetadata(),
+            verified=self.verified,
+            verified_examples=self.verified_examples,
         )
         scoped._schema_cache = self._schema_cache
         scoped._generation_budget = self._generation_budget
@@ -687,6 +788,8 @@ class _GenerationRun:
     # The cascade tier that produced the answer (or tried last, on failure);
     # None for a plain generator.
     tier: str | None = None
+    # The verified query that answered without a model call.
+    verified_id: int | None = None
 
     @property
     def escalated(self) -> bool:

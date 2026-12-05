@@ -24,6 +24,7 @@ from querypilot.generation import (
     CascadeTier,
     OpenAISQLGenerator,
 )
+from querypilot.verified import VerifiedQuery, VerifiedStore
 
 __all__ = [
     "AccessPolicy",
@@ -48,4 +49,6 @@ __all__ = [
     "SchemaMatch",
     "TableSchema",
     "ValidationResult",
+    "VerifiedQuery",
+    "VerifiedStore",
 ]

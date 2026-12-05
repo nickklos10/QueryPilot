@@ -143,6 +143,10 @@ def main(argv: list[str] | None = None) -> int:
     add_trace_parser(subparsers)
     add_hooks_parser(subparsers)
 
+    from querypilot.verified.cli import add_verified_parser
+
+    add_verified_parser(subparsers)
+
     eval_parser = subparsers.add_parser("eval", help="Eval-driven SQL reliability harness.")
     eval_subparsers = eval_parser.add_subparsers(dest="eval_command", required=True)
 
@@ -227,6 +231,10 @@ def main(argv: list[str] | None = None) -> int:
         from querypilot.trace.cli import run_hooks
 
         return run_hooks(args)
+    if args.command == "verified":
+        from querypilot.verified.cli import run_verified
+
+        return run_verified(args)
     if args.command == "eval":
         if args.eval_command == "run":
             return _eval_run(args)
@@ -247,10 +255,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _add_eval_replay_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--audit-jsonl",
-        required=True,
         help="Path to a JSONL audit log written by JSONLAuditSink.",
+    )
+    source.add_argument(
+        "--verified",
+        help=(
+            "Path to a verified query store: its approved entries become cases with their "
+            "SQL as gold (stale entries are skipped unless --include-stale)."
+        ),
     )
     parser.add_argument(
         "--fixture-db",
@@ -292,6 +307,11 @@ def _add_eval_replay_args(parser: argparse.ArgumentParser) -> None:
         "--include-empty",
         action="store_true",
         help="Include cases that returned zero rows.",
+    )
+    parser.add_argument(
+        "--include-stale",
+        action="store_true",
+        help="With --verified: include entries whose tables changed since approval.",
     )
     parser.add_argument(
         "--tag",
@@ -589,6 +609,22 @@ def _add_eval_run_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--verified",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Verified query store to answer from: questions with an approved entry skip "
+            "the model. The report shows the hit rate and the latency of cached answers."
+        ),
+    )
+    parser.add_argument(
+        "--verified-examples",
+        type=int,
+        default=0,
+        metavar="N",
+        help="With --verified: add the N most similar approved queries to the prompt (default 0).",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -677,12 +713,23 @@ def _eval_run(args: argparse.Namespace) -> int:
             tracker_factory = build_cost_tracker_factory(args.generator)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    verified = None
+    if args.verified:
+        from querypilot.verified.store import VerifiedStore
+
+        if not Path(args.verified).is_file():
+            raise SystemExit(f"Verified query store not found: {args.verified}")
+        verified = VerifiedStore(args.verified)
+    elif args.verified_examples:
+        raise SystemExit("--verified-examples needs --verified.")
     qp_factory = build_qp_factory(
         database_url=args.database_url or suite.fixture_db or "",
         dialect=args.dialect,
         generator=generator,
         max_rows=args.max_rows,
         timeout_seconds=args.timeout_seconds,
+        verified=verified,
+        verified_examples=args.verified_examples,
     )
 
     report = run_suite(
@@ -929,7 +976,28 @@ def _eval_init(args: argparse.Namespace) -> int:
 
 def _eval_replay(args: argparse.Namespace) -> int:
     from querypilot.evals.loader import write_suite
-    from querypilot.evals.replay import replay_from_jsonl
+    from querypilot.evals.replay import replay_from_jsonl, replay_from_verified
+
+    if args.verified:
+        from querypilot.core.client import QueryPilot
+
+        try:
+            schema = QueryPilot.connect(args.fixture_db, dialect=args.fixture_dialect).get_schema()
+            suite = replay_from_verified(
+                args.verified,
+                fixture_db=args.fixture_db,
+                fixture_dialect=args.fixture_dialect,
+                schema=schema,
+                suite_name=args.name if args.name != "audit_replay" else "verified",
+                include_stale=args.include_stale,
+                limit=args.limit,
+                extra_tags=args.tag,
+            )
+        except FileNotFoundError as exc:
+            raise SystemExit(str(exc)) from exc
+        target = write_suite(suite, args.output)
+        print(f"Wrote {len(suite.cases)} cases to {target}")
+        return 0
 
     suite = replay_from_jsonl(
         args.audit_jsonl,

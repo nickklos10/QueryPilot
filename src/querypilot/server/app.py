@@ -158,6 +158,7 @@ def create_app(
             "execution_time_ms": answer.execution_time_ms,
             "tier": answer.tier,
             "escalated": answer.escalated,
+            "verified": answer.verified_id is not None,
             "note": note,
             "data_is_untrusted": True,
         }

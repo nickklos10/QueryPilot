@@ -80,6 +80,10 @@ class CaseResult(BaseModel):
     escalation_reason: str | None = None
     cost_by_tier: dict[str, float | None] | None = None
 
+    # Verified query cache: True when the case was answered from an approved
+    # entry without a model call; None when the client had no verified store.
+    verified_hit: bool | None = None
+
     tags: list[str] = Field(default_factory=list)
     error: str | None = None
     traceback: str | None = None
@@ -189,6 +193,8 @@ def _run_question_case(
     run = qp._generate_and_run(question)
     result = _score_question_case(case, qp, comparison, run, timings)
     result.deterministic_repairs = run.deterministic_repairs
+    if qp.verified is not None:
+        result.verified_hit = run.verified_id is not None
     if run.attempts is not None and run.attempts.cascade:
         result.tier = run.tier
         result.escalated = run.escalated
@@ -453,7 +459,8 @@ def _attach_cost(result: CaseResult, cost_tracker: CostTracker) -> CaseResult:
     if usage is not None and usage.estimated_usd is not None:
         result.estimated_cost_usd = usage.estimated_usd
         result.cost_known = True
-    elif calls == 0:
+    elif calls == 0 or (result.verified_hit and usage is None):
+        # A verified hit makes no model call.
         result.estimated_cost_usd = 0.0
         result.cost_known = True
     else:

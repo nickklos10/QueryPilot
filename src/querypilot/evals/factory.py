@@ -17,6 +17,7 @@ from querypilot.evals.loader import load_suite, load_suite_dir
 from querypilot.evals.pipeline import QueryPilotFactory
 from querypilot.evals.suite import BenchmarkCase, BenchmarkSuite
 from querypilot.generation.sql_generator import DemoSQLGenerator, SQLGenerator
+from querypilot.verified.store import VerifiedStore
 
 GENERATOR_NAMES = ("demo", "openai", "anthropic", "openai-compatible")
 
@@ -160,6 +161,8 @@ def build_qp_factory(
     max_rows: int = 100,
     timeout_seconds: int = 10,
     max_generation_attempts: int = 3,
+    verified: VerifiedStore | None = None,
+    verified_examples: int = 0,
 ) -> QueryPilotFactory:
     def _make(case: BenchmarkCase) -> QueryPilot:
         url = case.fixture_db or database_url
@@ -171,6 +174,8 @@ def build_qp_factory(
             timeout_seconds=timeout_seconds,
             max_generation_attempts=max_generation_attempts,
             generator=generator,
+            verified=verified,
+            verified_examples=verified_examples,
         )
 
     return _make

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from querypilot.audit.sinks import AuditSink
 from querypilot.audit.types import QueryAuditRecord
@@ -11,6 +12,10 @@ from querypilot.evals.suite import (
     ComparisonConfig,
     SuiteThresholds,
 )
+
+if TYPE_CHECKING:
+    from querypilot.core.types import DatabaseSchema
+    from querypilot.verified.store import VerifiedStore
 
 _DEFAULT_TAGS = ("replay", "regression")
 _DEFAULT_REPLAY_OPERATION = "ask"
@@ -103,6 +108,65 @@ def replay_from_jsonl(
         extra_tags=extra_tags,
         thresholds=thresholds,
         comparison=comparison,
+    )
+
+
+def replay_from_verified(
+    store: VerifiedStore | str | Path,
+    *,
+    fixture_db: str,
+    fixture_dialect: str | None = None,
+    schema: DatabaseSchema | None = None,
+    suite_name: str = "verified",
+    include_stale: bool = False,
+    limit: int = 1000,
+    extra_tags: Iterable[str] = (),
+    thresholds: SuiteThresholds | None = None,
+    comparison: ComparisonConfig | None = None,
+) -> BenchmarkSuite:
+    """A regression suite whose gold SQL is the approved SQL of each verified query.
+
+    Only approved entries become cases. With ``schema`` (the fixture database's),
+    stale entries (a table changed since approval) are left out unless
+    ``include_stale``: their SQL may no longer be the right answer.
+    """
+    from querypilot.verified.store import APPROVED, VerifiedStore
+
+    opened = not isinstance(store, VerifiedStore)
+    source = VerifiedStore(store) if opened else store
+    if opened and not Path(source.path).is_file():
+        raise FileNotFoundError(f"Verified query store not found: {store}")
+    try:
+        entries = source.entries(APPROVED)
+    finally:
+        if opened:
+            source.close()
+    tags = ["verified", "regression", *extra_tags]
+    cases: list[BenchmarkCase] = []
+    for entry in entries:
+        if schema is not None and not include_stale and entry.is_stale(schema):
+            continue
+        cases.append(
+            BenchmarkCase(
+                id=f"verified-{entry.id}",
+                question=entry.question,
+                gold_sql=entry.sql,
+                fixture_db=fixture_db,
+                tags=[*tags, f"source:{entry.source}"],
+                source="verified",
+                original_timestamp=entry.approved_at.isoformat() if entry.approved_at else None,
+                original_question=entry.question,
+            )
+        )
+        if len(cases) >= limit:
+            break
+    return BenchmarkSuite(
+        name=suite_name,
+        fixture_db=fixture_db,
+        fixture_dialect=fixture_dialect or dialect_from_url(fixture_db),
+        thresholds=thresholds or SuiteThresholds(),
+        comparison=comparison or ComparisonConfig(),
+        cases=cases,
     )
 
 

@@ -349,6 +349,12 @@ def render_config_template(database_url: str | None, tables: list[str]) -> str:
             "  #   - {provider: anthropic, model: claude-sonnet-5-5, max_attempts: 2}",
             "  # escalate_on: [no_sql, validation, execution, empty]",
             "",
+            "# Verified queries: approved SQL answered without a model call",
+            "# (querypilot verified add / import / approve).",
+            "# verified:",
+            "#   path: .querypilot/verified.db",
+            "#   examples: 0   # similar approved queries added to the prompt",
+            "",
         ]
     )
     return "\n".join(lines)

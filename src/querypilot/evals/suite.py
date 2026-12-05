@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-CaseSource = Literal["authored", "audit_replay"]
+CaseSource = Literal["authored", "audit_replay", "verified"]
 ExpectedFailureKind = Literal["validation", "generation", "execution"]
 
 

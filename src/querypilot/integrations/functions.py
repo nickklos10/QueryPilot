@@ -67,7 +67,7 @@ def tool_function(
         def function(sql: str) -> dict[str, Any]:
             return emit(toolkit.dispatch(name, {"sql": sql}))
 
-    elif tool.key == "ask_database":
+    elif tool.key in {"ask_database", "find_verified_query"}:
 
         def function(question: str) -> dict[str, Any]:
             return emit(toolkit.dispatch(name, {"question": question}))

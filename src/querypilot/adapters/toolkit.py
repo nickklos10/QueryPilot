@@ -43,6 +43,8 @@ TOOL_KEYS = (
     "run_sql",
     "ask_database",
 )
+# Advertised only when the client has a verified query store.
+VERIFIED_TOOL_KEY = "find_verified_query"
 ROW_FILTER_NOTE = (
     "Row-level filters from the access policy were applied, so the results only "
     "include rows you are allowed to see."
@@ -64,6 +66,7 @@ _TITLES = {
     "validate_sql": "Validate SQL",
     "run_sql": "Run SQL",
     "ask_database": "Ask the database",
+    VERIFIED_TOOL_KEY: "Find a verified query",
 }
 
 
@@ -102,7 +105,7 @@ class QueryPilotToolkit:
         self.querypilot = querypilot
         self.max_payload_chars = max_payload_chars
         self.max_cell_chars = max_cell_chars
-        self._names = {key: key for key in TOOL_KEYS}
+        self._names = {key: key for key in (*TOOL_KEYS, VERIFIED_TOOL_KEY)}
         self._names.update(names or {})
         if include_ask is None:
             from querypilot.generation.sql_generator import DemoSQLGenerator
@@ -112,6 +115,8 @@ class QueryPilotToolkit:
         self._tools = [
             self._build(key) for key in TOOL_KEYS if key != "ask_database" or include_ask
         ]
+        if querypilot.verified is not None:
+            self._tools.append(self._build(VERIFIED_TOOL_KEY))
 
     # ------------------------------------------------------------------ definitions
 
@@ -224,6 +229,7 @@ class QueryPilotToolkit:
             "validate_sql": self._validate_sql,
             "run_sql": self._run_sql,
             "ask_database": self._ask_database,
+            VERIFIED_TOOL_KEY: self._find_verified_query,
         }
         return QueryPilotTool(
             key=key,
@@ -373,8 +379,35 @@ class QueryPilotToolkit:
         payload["warnings"] = [clean_error(warning) for warning in answer.validation.warnings]
         if answer.tier is not None:
             payload["tier"] = answer.tier
+        if answer.verified_id is not None:
+            payload["verified"] = True
         _add_note(payload, row_note)
         return _with_note_last(payload)
+
+    def _find_verified_query(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        question = _string_argument(arguments, "question")
+        qp = self.querypilot
+        if qp.verified is None:
+            return _error("No verified query store is configured.")
+        match = qp.find_verified(question)
+        visible = self.visible_schema()
+        similar = [
+            {"question": entry.question, "sql": entry.sql, "similarity": round(score, 3)}
+            for entry, score in qp.verified.similar(question, 3)
+            if entry.readable_in(visible) and (match is None or entry.id != match.id)
+        ]
+        payload: dict[str, Any] = {"ok": True, "match": None, "similar": similar}
+        if match is not None:
+            payload["match"] = {
+                "question": match.question,
+                "sql": match.sql,
+                "approved_by": match.approved_by,
+                "approved_at": match.approved_at.isoformat() if match.approved_at else None,
+            }
+            payload["note"] = f"A person approved this SQL for the question; run it with {self.name_of('run_sql')}."
+        elif similar:
+            payload["note"] = "No approved SQL for this exact question; the similar ones are examples to adapt."
+        return payload
 
     # ------------------------------------------------------------------ helpers
 
@@ -562,6 +595,15 @@ def _tool_specs(
                 "so you control the query."
             ),
             {"question": {"type": "string", "description": "The question to answer."}},
+        ),
+        VERIFIED_TOOL_KEY: (
+            (
+                "Look up SQL a person has approved for a question. Returns the approved query "
+                "for this exact question (ignoring case and punctuation) if there is one, and "
+                "the closest approved questions with their SQL. Call it before writing SQL "
+                f"yourself; run a match with {n('run_sql')}, and adapt the similar ones."
+            ),
+            {"question": {"type": "string", "description": "The question to look up."}},
         ),
     }
 

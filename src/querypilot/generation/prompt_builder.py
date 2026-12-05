@@ -45,8 +45,8 @@ class SQLGenerationPrompt(BaseModel):
     ``instructions`` and ``context`` (the schema and business rules) depend only
     on the schema, the dialect and ``max_rows``, so they are byte-identical for
     every question and every repair on the same schema: providers can cache
-    them. ``request`` holds what changes per call (the question, and for a
-    repair the previous SQL and feedback). ``user_prompt`` is
+    them. ``request`` holds what changes per call (any verified examples, the
+    question, and for a repair the previous SQL and feedback). ``user_prompt`` is
     ``context`` followed by ``request``.
     """
 
@@ -104,7 +104,14 @@ def build_sql_generation_prompt(
         context_parts.extend(f"- {hint}" for hint in schema.hints)
     context = "\n".join(context_parts)
 
-    parts = [f"Question: {question}"]
+    parts: list[str] = []
+    if schema.examples:
+        # Per-question, so after the cacheable context.
+        parts.append("Verified examples (similar questions, with the SQL a person approved for them):")
+        for example in schema.examples:
+            parts.extend(["", f"Example question: {example.question}", "Example SQL:", example.sql.strip()])
+        parts.append("")
+    parts.append(f"Question: {question}")
     if previous_sql:
         parts.extend(["", "Previous SQL:", previous_sql.strip()])
         if validation_errors:
