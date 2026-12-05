@@ -58,9 +58,9 @@ _GRAIN_TEMPLATES: dict[str, dict[str, str]] = {
     "oracle": {
         "day": "TRUNC({c}, 'DD')",
         "week": "TRUNC({c}, 'IW')",
-        "month": "TRUNC({c}, 'MM')",
+        "month": "TRUNC({c}, 'MONTH')",
         "quarter": "TRUNC({c}, 'Q')",
-        "year": "TRUNC({c}, 'YYYY')",
+        "year": "TRUNC({c}, 'YEAR')",
     },
     "hive": {
         "day": "TO_DATE({c})",
