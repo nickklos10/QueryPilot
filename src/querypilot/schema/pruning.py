@@ -45,21 +45,22 @@ def visible_schema(schema: DatabaseSchema, config: QueryPilotConfig) -> Database
     """Copy of ``schema`` without the tables and columns the access policy hides."""
     tables: list[TableSchema] = []
     for table in schema.tables:
-        if not table_is_visible(table.name, config):
+        if not table_is_visible(table, schema, config):
             continue
         columns = [
             column.model_copy()
             for column in table.columns
-            if column_is_visible(table.name, column.name, config)
+            if column_is_visible(table, column.name, schema, config)
         ]
         kept = {column.name.lower() for column in columns}
         foreign_keys = [
             foreign_key.model_copy()
             for foreign_key in table.foreign_keys
-            if table_is_visible(foreign_key.referred_table, config)
+            if (target := schema.foreign_key_target(table, foreign_key)) is not None
+            and table_is_visible(target, schema, config)
             and all(name.lower() in kept for name in foreign_key.columns)
             and all(
-                column_is_visible(foreign_key.referred_table, name, config)
+                column_is_visible(target, name, schema, config)
                 for name in foreign_key.referred_columns
             )
         ]
@@ -110,7 +111,7 @@ def prune_schema(
     if token_budget <= 0 or not schema.tables:
         return schema
     sizes = {
-        table.name.lower(): table_tokens(table, schema.dialect, sample_values)
+        table.qualified_name.lower(): table_tokens(table, schema.dialect, sample_values)
         for table in schema.tables
     }
     if sum(sizes.values()) <= token_budget:
@@ -118,7 +119,7 @@ def prune_schema(
 
     graph = foreign_key_graph(schema)
     scores = table_scores(schema, question)
-    order = {table.name.lower(): index for index, table in enumerate(schema.tables)}
+    order = {table.qualified_name.lower(): index for index, table in enumerate(schema.tables)}
     matched = sorted(scores, key=lambda name: (-scores[name], order[name]))
     relevance = _relevance(scores, graph)
 
@@ -141,7 +142,7 @@ def prune_schema(
                 chosen_set.update(path)
 
     return schema.model_copy(
-        update={"tables": [t for t in schema.tables if t.name.lower() in chosen_set]}
+        update={"tables": [t for t in schema.tables if t.qualified_name.lower() in chosen_set]}
     )
 
 
@@ -169,10 +170,13 @@ def foreign_key_graph(schema: DatabaseSchema) -> dict[str, set[str]]:
     names = schema.table_names
     graph: dict[str, set[str]] = {name: set() for name in names}
     for table in schema.tables:
-        source = table.name.lower()
+        source = table.qualified_name.lower()
         for foreign_key in table.foreign_keys:
-            target = foreign_key.referred_table.split(".")[-1].lower()
-            if target in names and target != source:
+            referred = schema.foreign_key_target(table, foreign_key)
+            if referred is None:
+                continue
+            target = referred.qualified_name.lower()
+            if target != source:
                 graph[source].add(target)
                 graph[target].add(source)
     return graph

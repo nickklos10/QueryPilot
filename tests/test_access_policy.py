@@ -288,10 +288,8 @@ MASK_EMAIL = AccessPolicy(masking_rules={"customers": {"email": MaskingRule(mode
     "sql",
     [
         "SELECT email AS contact FROM customers",
-        "SELECT LOWER(email) AS e FROM customers",
-        "SELECT 'x' || email AS e FROM customers",
         "SELECT c.email AS e FROM customers AS c",
-        "SELECT (SELECT MAX(email) FROM customers) AS e FROM orders",
+        "SELECT (SELECT email FROM customers WHERE id = 1) AS e FROM orders",
         "WITH x AS (SELECT email AS hidden FROM customers) SELECT hidden FROM x",
         "SELECT t.e FROM (SELECT email AS e FROM customers) AS t",
         "SELECT customer_name AS e FROM customers WHERE id = 1 UNION ALL SELECT email FROM customers",
@@ -310,7 +308,7 @@ def test_masking_by_position_leaves_other_columns_alone(tenant_db_url: str) -> N
     qp = QueryPilot.connect(tenant_db_url, access_policy=MASK_EMAIL)
 
     rows = qp.execute_sql("SELECT * FROM customers WHERE id = 1").rows
-    counted = qp.execute_sql("SELECT COUNT(email) AS n FROM customers").rows
+    counted = qp.execute_sql("SELECT COUNT(*) AS n FROM customers").rows
 
     assert rows == [
         {
@@ -334,3 +332,76 @@ def test_blocked_column_cannot_be_reached_through_cte_star(tenant_db_url: str) -
 
     assert result.valid is False
     assert result.blocked_reason == "Column is blocked by access policy: customers.email"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT DISTINCT email FROM customers",
+        "SELECT COUNT(email) AS contact_count FROM customers",
+        "SELECT LOWER(email) AS contact FROM customers",
+        "SELECT email AS contact FROM customers ORDER BY contact",
+        "SELECT email AS contact FROM customers ORDER BY 1",
+        "WITH contacts AS (SELECT email FROM customers) SELECT email FROM contacts GROUP BY email",
+    ],
+)
+def test_masked_columns_are_only_available_as_direct_projections(tenant_db_url: str, sql: str) -> None:
+    qp = QueryPilot.connect(tenant_db_url, access_policy=MASK_EMAIL)
+
+    result = qp.validate_sql(sql)
+
+    assert not result.valid
+    assert result.blocked_reason == "Masked columns may only be used as direct output columns."
+
+
+def test_schema_qualified_policy_is_shared_by_execution_and_discovery(tmp_path) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("duckdb_engine")
+    with duckdb.connect(str(tmp_path / "namespaces.duckdb")) as conn:
+        conn.execute("CREATE SCHEMA store; CREATE SCHEMA warehouse")
+        conn.execute("CREATE TABLE store.items (id INTEGER, label VARCHAR, category VARCHAR)")
+        conn.execute("CREATE TABLE warehouse.items (id INTEGER, label VARCHAR, storage VARCHAR)")
+        conn.execute("INSERT INTO store.items VALUES (1, 'Pencil', 'Office'), (2, 'Desk', 'Furniture')")
+        conn.execute("INSERT INTO warehouse.items VALUES (1, 'Stapler', 'A4')")
+
+    url = f"duckdb:///{tmp_path / 'namespaces.duckdb'}"
+    policy = AccessPolicy(
+        row_filters={"store.items": "id = 1"},
+        blocked_columns={"store.items": ["category"]},
+        masking_rules={"store.items": {"label": MaskingRule()}},
+    )
+    qp = QueryPilot.connect(url, schemas=["store", "warehouse"], access_policy=policy, sample_values=2)
+
+    assert qp.get_schema().get_table("items") is None
+    assert not qp.validate_sql("SELECT id FROM items").valid
+    assert not qp.validate_sql("SELECT category FROM store.items").valid
+    assert qp.execute_sql("SELECT label FROM store.items").rows == [{"label": "[REDACTED]"}]
+    assert qp.execute_sql("SELECT label FROM warehouse.items").rows == [{"label": "Stapler"}]
+    assert qp.execute_sql("SELECT id FROM store.items").rows == [{"id": 1}]
+    assert {match.table for match in qp.search_schema("items")} == {"store.items", "warehouse.items"}
+    store = qp.handle_tool_call("describe_table", {"table_name": "store.items"})["tables"][0]
+    assert {column["name"] for column in store["columns"]} == {"id", "label"}
+    assert store["columns"][1]["masked"] == "redact"
+
+    scoped = QueryPilot.connect(url, schemas=["store", "warehouse"], allowed_tables=["store.items"])
+    assert [table.qualified_name for table in scoped.visible_schema().tables] == ["store.items"]
+    assert not scoped.validate_sql("SELECT id FROM warehouse.items").valid
+    assert not scoped.validate_sql("SELECT id FROM items").valid
+    ambiguous = QueryPilot.connect(url, schemas=["store", "warehouse"], allowed_tables=["items"])
+    assert not ambiguous.visible_schema().tables
+    assert not ambiguous.validate_sql("SELECT id FROM store.items").valid
+
+
+def test_policy_matches_complete_quoted_column_names(tmp_path) -> None:
+    path = tmp_path / "labels.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE items ("region.label" TEXT, label TEXT)')
+        conn.execute("INSERT INTO items VALUES ('North', 'Pencil')")
+    qp = QueryPilot.connect(
+        f"sqlite:///{path}",
+        access_policy=AccessPolicy(masking_rules={"items": {"region.label": MaskingRule()}}),
+    )
+
+    result = qp.execute_sql('SELECT "region.label" AS region, label FROM items')
+
+    assert result.rows == [{"region": "[REDACTED]", "label": "Pencil"}]

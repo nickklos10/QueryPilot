@@ -214,9 +214,9 @@ def test_row_filter_holds_under_join(proxy_url: str) -> None:
 def test_masking_applies_by_output_position(proxy_url: str) -> None:
     with psycopg.connect(proxy_url) as conn:
         direct = conn.execute("SELECT name, email, phone FROM customers ORDER BY id").fetchall()
-        aliased = conn.execute("SELECT upper(email) AS contact, name FROM customers ORDER BY id").fetchall()
+        aliased = conn.execute("SELECT email AS contact, name FROM customers ORDER BY id").fetchall()
         via_cte = conn.execute(
-            "WITH x AS (SELECT email AS e FROM customers) SELECT e FROM x ORDER BY e"
+            "WITH x AS (SELECT id, email AS e FROM customers) SELECT e FROM x ORDER BY id"
         ).fetchall()
         binary = conn.cursor(binary=True).execute(
             "SELECT c.email, o.amount FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.id = %s",

@@ -237,7 +237,8 @@ def test_schema_qualified_table_is_not_mistaken_for_a_path() -> None:
     validator = SQLValidator(QueryPilotConfig(dialect="duckdb"))
 
     result = validator.validate(
-        "SELECT id FROM main.customers", _schema_with_tables("duckdb", "customers")
+        "SELECT id FROM main.customers",
+        _schema_with_tables("duckdb", "customers").model_copy(update={"default_schema": "main"}),
     )
 
     assert result.valid is True

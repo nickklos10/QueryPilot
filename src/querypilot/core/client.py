@@ -211,7 +211,7 @@ class QueryPilot:
     def _with_samples(self, table: TableSchema) -> TableSchema:
         if self.config.sample_values <= 0:
             return table.model_copy(deep=True)
-        samples = cached_samples(self.connector, table, self.config.dialect, self.config)
+        samples = cached_samples(self.connector, table, self.config.dialect, self.config, self.get_schema())
         return apply_samples(table, samples, limit=self.config.sample_values)
 
     def search_schema(self, query: str) -> list[SchemaMatch]:

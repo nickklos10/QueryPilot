@@ -34,13 +34,14 @@ def introspect_engine(
     connection's default schema is read. A table that fails to reflect is skipped.
     """
     if engine.dialect.name == "duckdb":
-        tables = _duckdb_tables(engine, schemas)
+        tables, default_schema = _duckdb_tables(engine, schemas)
     else:
         inspector = inspect(engine)
+        default_schema = inspector.default_schema_name
         tables = []
         for schema in schemas or [None]:
             tables.extend(_inspector_tables(inspector, dialect, schema))
-    return DatabaseSchema(dialect=dialect, tables=tables)
+    return DatabaseSchema(dialect=dialect, tables=tables, default_schema=default_schema)
 
 
 def _inspector_tables(inspector: Inspector, dialect: str, schema: str | None) -> list[TableSchema]:
@@ -189,7 +190,7 @@ WHERE database_name = current_database()
 """
 
 
-def _duckdb_tables(engine: Engine, schemas: list[str] | None) -> list[TableSchema]:
+def _duckdb_tables(engine: Engine, schemas: list[str] | None) -> tuple[list[TableSchema], str]:
     with engine.connect() as conn:
         default_schema = conn.execute(text("SELECT current_schema()")).scalar()
         relations = conn.execute(text(_DUCKDB_RELATIONS)).mappings().all()
@@ -242,4 +243,4 @@ def _duckdb_tables(engine: Engine, schemas: list[str] | None) -> list[TableSchem
             )
         except Exception:
             logger.warning("Skipping table %s: could not read its definition", key[1], exc_info=True)
-    return tables
+    return tables, default_schema

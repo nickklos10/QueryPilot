@@ -30,7 +30,7 @@ from sqlglot import exp
 
 from querypilot.connectors.base import BaseConnector
 from querypilot.core.config import QueryPilotConfig
-from querypilot.core.types import ColumnSchema, TableSchema
+from querypilot.core.types import ColumnSchema, DatabaseSchema, TableSchema
 from querypilot.schema.search import split_words
 
 logger = logging.getLogger(__name__)
@@ -83,28 +83,27 @@ _SENSITIVE_PARTS = frozenset(
 _SQLGLOT_DIALECTS = {"postgresql": "postgres", "mssql": "tsql", "mariadb": "mysql"}
 
 
-def _lower(names: list[str] | None) -> set[str]:
-    return {name.split(".")[-1].strip('"').lower() for name in names or []}
-
-
-def table_is_visible(table_name: str, config: QueryPilotConfig) -> bool:
-    """False for blocked tables and tables outside a non-empty ``allowed_tables``."""
-    name = table_name.split(".")[-1].strip('"').lower()
-    if config.blocked_tables and name in _lower(config.blocked_tables):
+def table_is_visible(table: TableSchema, schema: DatabaseSchema, config: QueryPilotConfig) -> bool:
+    """False for blocked tables and tables outside a non-empty allowed_tables."""
+    if schema.policy_keys(table) & {name.lower() for name in config.blocked_tables or []}:
         return False
-    return not (config.allowed_tables and name not in _lower(config.allowed_tables))
+    return not config.allowed_tables or bool(
+        schema.policy_keys(table, allow=True) & {name.lower() for name in config.allowed_tables}
+    )
 
 
-def column_is_visible(table_name: str, column_name: str, config: QueryPilotConfig) -> bool:
-    """False for blocked columns and columns outside the table's ``allowed_columns``."""
+def column_is_visible(
+    table: TableSchema, column_name: str, schema: DatabaseSchema, config: QueryPilotConfig
+) -> bool:
+    """False for blocked columns and columns outside the table's allowed_columns."""
     policy = config.access_policy
-    table = table_name.split(".")[-1].strip('"').lower()
+    keys = schema.policy_keys(table)
     column = column_name.lower()
     for blocked_table, columns in policy.blocked_columns.items():
-        if blocked_table.lower() == table and column in {c.lower() for c in columns}:
+        if blocked_table.lower() in keys and column in {c.lower() for c in columns}:
             return False
     for allowed_table, columns in policy.allowed_columns.items():
-        if allowed_table.lower() == table and column not in {c.lower() for c in columns}:
+        if allowed_table.lower() in keys and column not in {c.lower() for c in columns}:
             return False
     return True
 
@@ -123,18 +122,24 @@ def sample_token_allowance(table: TableSchema, sample_values: int) -> int:
     return text_columns * (2 + 4 * max(sample_values, ENUM_MAX_VALUES // 2))
 
 
-def table_can_be_sampled(table_name: str, config: QueryPilotConfig) -> bool:
-    if config.sample_values <= 0 or not table_is_visible(table_name, config):
+def table_can_be_sampled(table: TableSchema, schema: DatabaseSchema, config: QueryPilotConfig) -> bool:
+    if config.sample_values <= 0 or not table_is_visible(table, schema, config):
         return False
-    lowered = table_name.lower()
-    return not any(name.lower() == lowered for name in config.access_policy.row_filters)
+    return not schema.policy_keys(table) & {name.lower() for name in config.access_policy.row_filters}
 
 
-def column_can_be_sampled(table: TableSchema, column: ColumnSchema, config: QueryPilotConfig) -> bool:
-    if not column_is_visible(table.name, column.name, config):
+def column_can_be_sampled(
+    table: TableSchema,
+    column: ColumnSchema,
+    config: QueryPilotConfig,
+    schema: DatabaseSchema | None = None,
+) -> bool:
+    schema = schema or DatabaseSchema(dialect=config.dialect, tables=[table])
+    if not column_is_visible(table, column.name, schema, config):
         return False
+    keys = schema.policy_keys(table)
     for masked_table, rules in config.access_policy.masking_rules.items():
-        if masked_table.lower() == table.name.lower() and column.name.lower() in {
+        if masked_table.lower() in keys and column.name.lower() in {
             name.lower() for name in rules
         }:
             return False
@@ -214,6 +219,8 @@ def fetch_table_samples(
     table: TableSchema,
     dialect: str,
     config: QueryPilotConfig,
+    *,
+    schema: DatabaseSchema,
     columns: list[ColumnSchema] | None = None,
 ) -> dict[str, list[str]]:
     """Sample values keyed by lower-cased column name, for the sampleable columns only.
@@ -224,14 +231,17 @@ def fetch_table_samples(
     value maps to ``[]``.
     """
     samples: dict[str, list[str]] = {}
-    if not table_can_be_sampled(table.name, config):
+    if not table_can_be_sampled(table, schema, config):
         return samples
+    sample_table = table
+    if table.schema_name is None and schema.default_schema:
+        sample_table = table.model_copy(update={"schema_name": schema.default_schema})
     for column in columns if columns is not None else table.columns:
-        if not column_can_be_sampled(table, column, config):
+        if not column_can_be_sampled(table, column, config, schema):
             continue
         values: list[str] = []
         try:
-            sql = build_sample_query(table, column, dialect, MAX_DISTINCT_VALUES + 1)
+            sql = build_sample_query(sample_table, column, dialect, MAX_DISTINCT_VALUES + 1)
             rows, _ = connector.execute_readonly(sql)
         except Exception as exc:  # noqa: BLE001 - samples are best-effort
             logger.debug("Sampling %s.%s failed: %s", table.name, column.name, exc)
@@ -261,23 +271,24 @@ def cached_samples(
     table: TableSchema,
     dialect: str,
     config: QueryPilotConfig,
+    schema: DatabaseSchema,
 ) -> dict[str, list[str]]:
     """Like ``fetch_table_samples`` but fetches each column at most once per connector.
 
     The policy is re-applied on every call, so a stricter config sharing the
     connector never sees values of a column it may not sample.
     """
-    if not table_can_be_sampled(table.name, config):
+    if not table_can_be_sampled(table, schema, config):
         return {}
-    wanted = [column for column in table.columns if column_can_be_sampled(table, column, config)]
+    wanted = [column for column in table.columns if column_can_be_sampled(table, column, config, schema)]
     if not wanted:
         return {}
-    table_key = table.name.lower()
+    table_key = table.qualified_name.lower()
     with _CACHE_LOCK:
         cache = _CACHE.setdefault(connector, {})
         missing = [column for column in wanted if (table_key, column.name.lower()) not in cache]
     if missing:
-        fetched = fetch_table_samples(connector, table, dialect, config, columns=missing)
+        fetched = fetch_table_samples(connector, table, dialect, config, schema=schema, columns=missing)
         with _CACHE_LOCK:
             for column in missing:
                 cache[(table_key, column.name.lower())] = fetched.get(column.name.lower(), [])

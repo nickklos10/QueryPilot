@@ -239,9 +239,8 @@ def test_repair_feedback_and_errors_redact_stored_values(tmp_path) -> None:
     conn = duckdb.connect(str(path))
     conn.execute("CREATE TABLE users (id INTEGER, email VARCHAR); INSERT INTO users VALUES (1, 'alice@x.com');")
     conn.close()
-    policy = AccessPolicy(masking_rules={"users": {"email": {"mode": "redact"}}})
     generator = ScriptedGenerator("SELECT CAST(email AS INTEGER) AS n FROM users")
-    qp = QueryPilot.connect(f"duckdb:///{path}", generator=generator, access_policy=policy)
+    qp = QueryPilot.connect(f"duckdb:///{path}", generator=generator)
 
     with pytest.raises(ValueError) as raised:
         qp.ask("email as a number")
