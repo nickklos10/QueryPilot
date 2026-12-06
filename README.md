@@ -9,9 +9,21 @@
 
 Safe, measurable SQL for AI agents.
 
-QueryPilot sits between an LLM agent and your database. It gives the agent read-only, policy-checked SQL tools for any SQLAlchemy database. It grounds the model in your real schema, feeds errors back so the model can fix its SQL, and ships an eval harness that proves the SQL is correct and stays correct.
+QueryPilot sits between an LLM agent and your database. It gives the agent read-only, policy-checked SQL tools for any SQLAlchemy database. It grounds the model in your real schema and feeds errors back so the model can fix its SQL. Each caller sees only what their policy allows, and warehouse scans are capped before they're billed. An eval harness proves the SQL is correct and keeps it correct.
 
 <p align="center"><img src="https://raw.githubusercontent.com/nickklos10/QueryPilot/main/docs/assets/eval-report.svg" alt="querypilot eval run terminal report" width="840"></p>
+
+**What you get**
+
+- **Safe by construction.** Every query is parsed, validated for SELECT only, checked against the real schema and rewritten with a row cap. It runs in a read-only transaction that is always rolled back. → [Connect any database](#connect-any-database), [Safety Engine](#safety-engine)
+- **Per-user access.** Column blocks, row filters and masking, per caller, with identity attributes bound as parameters. A caller can run as their own Postgres role, so row-level security applies too. → [Access Control](#access-control), [Per-user identity](#per-user-identity)
+- **Warehouse cost guards.** BigQuery dry runs and `maximum_bytes_billed`, and EXPLAIN-based caps on Snowflake, Databricks, Redshift and Trino. A query over the cap comes back as feedback the model can act on: narrow the query. → [Warehouse cost guards](#warehouse-cost-guards)
+- **Fewer wrong answers.** Grounded prompts, a repair loop that converges, deterministic column fixes, result-shape checks, a metrics layer, verified queries, and a cheap-to-large model cascade with voting. → [Better SQL from the model](#better-sql-from-the-model), [LLM SQL Generation](#llm-sql-generation)
+- **One toolset everywhere.** MCP, OpenAI, Anthropic, LangChain, LlamaIndex, OpenAI Agents SDK, Claude Agent SDK, a FastAPI server, and a Postgres wire-protocol proxy for clients you can't change. → [Give your agent the tools](#give-your-agent-the-tools), [`querypilot proxy`](#protect-any-postgres-client-querypilot-proxy-prototype)
+- **No repeated mistakes.** For tools QueryPilot can't sit in front of, such as Foundry's MCP SQL tool, `hooks` guards each query against the schemas the agent has already seen. `trace doctor` turns past failures into hints and regression cases. → [`querypilot trace` and `hooks`](#watch-the-sql-your-agent-already-runs-querypilot-trace-and-hooks)
+- **Proof it works.** Execution-truth eval suites, audit-log replay, cost per correct answer across models, and a CI gate. QueryPilot's own CI runs the repair loop offline, real Claude models, and real Postgres and Trino on every change. → [Eval quickstart](#eval-quickstart), [CI Gate](#ci-gate)
+
+New in 0.2.0: cost guards, per-user identity, fully qualified warehouse names, `trace`/`hooks`, the proxy, the metrics layer, verified queries, the model cascade, and model-backed CI. See the [release notes](https://github.com/nickklos10/QueryPilot/releases/tag/v0.2.0) and the [CHANGELOG](CHANGELOG.md).
 
 ## Quickstart
 
@@ -141,7 +153,7 @@ Driver handshakes, `SET`/`SHOW` of formatting settings, and catalog queries for 
 
 ## Watch the SQL your agent already runs: `querypilot trace` and `hooks`
 
-Some query tools can't sit behind QueryPilot, for example Palantir Foundry's MCP SQL tool. For those, QueryPilot reads what the agent did instead. `trace import` pairs every query tool call in Claude Code transcripts with its result. `hooks install` logs new calls live. `trace doctor` reports the failure rate by class, retry chains, latency and stalls, and says for each problem whether it is best fixed in the tool, the prompt, or the data:
+Some query tools can't sit behind QueryPilot, for example Palantir Foundry's MCP SQL tool. For those, QueryPilot reads what the agent did instead, so the agent doesn't make the same mistake twice: the guard remembers every schema the agent has seen and checks the next query against it, and the doctor turns past failures into hints for the next session. `trace import` pairs every query tool call in Claude Code transcripts with its result. `hooks install` logs new calls live. `trace doctor` reports the failure rate by class, retry chains, latency and stalls, and says for each problem whether it is best fixed in the tool, the prompt, or the data:
 
 ```bash
 querypilot trace doctor                        # reads ~/.claude/projects
@@ -216,7 +228,7 @@ The bundled `suites/smoke.yaml` runs against a tiny SQLite fixture (`tests/fixtu
 
 ## Audit-Log Replay
 
-`querypilot eval replay` turns a JSONL audit log written by `JSONLAuditSink` into a `BenchmarkSuite` whose gold SQL is the SQL that previously executed. Re-running that suite gates accuracy regressions against your own production traffic — the unique-to-QueryPilot capability the eval positioning rests on.
+`querypilot eval replay` turns a JSONL audit log written by `JSONLAuditSink` into a `BenchmarkSuite` whose gold SQL is the SQL that previously executed. Re-running that suite gates accuracy regressions against your own production traffic — so the queries that worked in production keep working.
 
 ```bash
 querypilot eval replay \
@@ -240,7 +252,7 @@ querypilot eval matrix \
     --output-dir benchmarks/results/bird-hard
 ```
 
-Every `SuiteReport` now carries `cost_per_correct_usd` (the run's total cost, failures included, divided by the answers that matched gold) and `correct_per_dollar`. A case's cost sums every model call it made, repairs included. When any case's usage or model price is unknown, both fields are `null` rather than a partial number. The leaderboard ranks entries that reach the correctness bar with 100% safety by cost per correct answer; the rest follow by correctness and are marked `*`. The bar is `--min-correctness`, else the suite's `thresholds.correctness_rate`; with neither, it ranks by pass rate as before. `--output-dir` writes one report JSON per generator plus `leaderboard.md` and `leaderboard.json`. Generators are written `provider[:model]`; all of them are built before any case runs, so a missing key fails fast.
+Every `SuiteReport` carries `cost_per_correct_usd` (the run's total cost, failures included, divided by the answers that matched gold) and `correct_per_dollar`. A case's cost sums every model call it made, repairs included. When any case's usage or model price is unknown, both fields are `null` rather than a partial number. The leaderboard ranks entries that reach the correctness bar with 100% safety by cost per correct answer; the rest follow by correctness and are marked `*`. The bar is `--min-correctness`, else the suite's `thresholds.correctness_rate`; with neither, it ranks by pass rate as before. `--output-dir` writes one report JSON per generator plus `leaderboard.md` and `leaderboard.json`. Generators are written `provider[:model]`; all of them are built before any case runs, so a missing key fails fast.
 
 A suite directory may mix databases, as `querypilot eval import` writes them, and is scored as one suite. To build the hard BIRD sample (100 simple, 80 moderate, 40 challenging) the same way every time:
 
@@ -383,9 +395,11 @@ from querypilot.generation import AnthropicSQLGenerator
 
 qp = QueryPilot.connect(
     "sqlite:///demo.db",
-    generator=AnthropicSQLGenerator(model="claude-sonnet-4-20250514"),
+    generator=AnthropicSQLGenerator(model="claude-sonnet-5-5"),
 )
 ```
+
+On Claude models that support structured outputs (Fable, Mythos, the 5 family, Opus 4.5 to 4.8, Sonnet 4.5 and 4.6, and Haiku 4.5), the answer is constrained to QueryPilot's JSON schema, so it always parses. Other models are asked for JSON in the prompt; if they wrap it in prose or a code fence, the JSON is still found and read.
 
 Claude 5-family models (Haiku 5.5, Sonnet 5.5, Opus 5.5 and later) think by default, and thinking tokens count against `max_tokens`. QueryPilot gives those models a 16,000-token output cap instead of the 800 it uses for SQL alone; only tokens actually generated are billed. Tune them with `effort` and `thinking`:
 
@@ -397,7 +411,7 @@ AnthropicSQLGenerator(model="claude-haiku-5-5", effort="low", thinking="off")
 
 ### Prompt caching and free repairs
 
-Every prompt now begins with the same block: the instructions, the schema DDL and the business rules. The question and any repair feedback come after it, so retries and repairs on the same schema resend identical leading text.
+Every prompt begins with the same block: the instructions, the schema DDL and the business rules. The question and any repair feedback come after it, so retries and repairs on the same schema resend identical leading text.
 
 - **Anthropic:** the schema block carries a `cache_control` breakpoint, so the instructions and schema are cached together. QueryPilot leaves the marker off when the block is shorter than the model's minimum cacheable length (512 tokens on Claude 5-family models, 1,024 to 4,096 on older ones). The schema stays in the user turn rather than the system prompt because it includes values and comments read from the database.
 - **OpenAI and OpenAI-compatible endpoints:** the shared block leads the input, so their automatic prefix caching applies.
@@ -885,22 +899,23 @@ Limits: an estimate that fails (a permissions error on EXPLAIN, for example) let
 
 ## Current Scope
 
-Shipped:
+Shipped in 0.2.0:
 
 - `pip install querypilot`, `querypilot demo/schema/sql/ask/init/mcp-config`, and a `querypilot.yaml` project config
-- connectors for SQLite and PostgreSQL built in, plus DuckDB, MySQL/MariaDB, SQL Server, Snowflake, BigQuery, Redshift, Trino, Oracle and Databricks through SQLAlchemy extras
+- connectors for SQLite and PostgreSQL built in, plus DuckDB, MySQL/MariaDB, SQL Server, Snowflake, BigQuery, Redshift, Trino, Oracle and Databricks through SQLAlchemy extras, with fully qualified `catalog.schema.table` names on the warehouses
 - dialect-aware SQL validation and rewriting (sqlglot), per-engine dangerous-function blocklists, and layered read-only execution
-- one agent toolkit exposed for MCP, OpenAI, Anthropic, LangChain, LlamaIndex, OpenAI Agents SDK, Claude Agent SDK and plain functions
-- grounded generation: keys, foreign keys, comments, policy-safe sample values, business hints, and threshold-gated schema pruning
-- OpenAI, Anthropic and OpenAI-compatible (Ollama, vLLM, LM Studio) generators with a repair loop for validation errors, database errors and empty results
+- one agent toolkit exposed for MCP, OpenAI, Anthropic, LangChain, LlamaIndex, OpenAI Agents SDK, Claude Agent SDK and plain functions, plus a FastAPI server and a Postgres wire-protocol proxy (prototype)
+- grounded generation: keys, foreign keys, comments, policy-safe sample values, business hints, threshold-gated schema pruning, and prompt caching
+- OpenAI, Anthropic (with structured outputs, `effort` and `thinking`) and OpenAI-compatible (Ollama, vLLM, LM Studio) generators, with a repair loop for validation errors, database errors, empty results and suspicious result shapes, and deterministic column fixes
+- a model cascade with multi-sample voting, a metrics layer the model can route to, and a verified query store
 - column policies, row filters and result masking, per caller with `identities` and `access_policies` (identity attributes bound as parameters, Postgres `SET ROLE`, per-user connections)
 - warehouse cost guards: BigQuery dry runs and `maximum_bytes_billed`, EXPLAIN-based caps on Snowflake, Databricks, Redshift and Trino, repairable rejections, and bytes scanned and warehouse cost in audit records, eval reports and `trace doctor`
+- `querypilot trace` and `hooks` for agents' existing query tools (Foundry built in): audit import, a PreToolUse guard, and `trace doctor` reports
 - in-memory and JSONL audit logging
-- FastAPI server and MCP server runtimes
 - **eval-driven harness**: YAML/JSON suites, execution-truth correctness scoring, safety/repair/latency/cost metrics, per-tag rollups, failure-category breakdown, threshold violations, JSON and terminal reports
-- **audit-log → regression suite** (`querypilot eval replay`), **CI regression gate** (`querypilot eval check`), and `querypilot eval init`
-- the SaaSPulse contamination-proof benchmark ([`benchmarks/`](benchmarks/))
+- **audit-log → regression suite** (`querypilot eval replay`), **CI regression gate** (`querypilot eval check`, with `--tolerance` for model runs), `eval matrix` with cost per correct answer, the offline `--generator faults` repair-loop gate, and `querypilot eval init`
+- the SaaSPulse contamination-proof benchmark, in precise and natural phrasing ([`benchmarks/`](benchmarks/)), and a reproducible BIRD hard sample
 
 ## Roadmap
 
-The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers.
+The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers and SSH tunnels, failing closed when a cost estimate fails, and filtering the proxy's catalog queries per identity.
