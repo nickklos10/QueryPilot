@@ -81,7 +81,13 @@ Every query is validated with [sqlglot](https://github.com/tobymao/sqlglot) for 
 
 ## Give your agent the tools
 
-Every integration exposes the same small toolset. Results are compact JSON, and errors come back as `{"ok": false, "error": ..., "hints": [...]}` rather than as exceptions, so the agent can correct itself.
+Every integration exposes the same small toolset. Results are compact JSON, and errors come back as `{"ok": false, "error": ..., "hints": [...], "kind": ...}` rather than as exceptions, so the agent can correct itself. `kind` says whose fault it is:
+
+- `validation`, `database` or `cost`: the SQL. Fix it and retry.
+- `timeout`: the query ran too long. Narrow it.
+- `upstream`: the connection or warehouse service failed, with `retryable`. Don't change the SQL.
+
+In `ask`, an upstream failure stops the repair loop instead of asking the model to "fix" SQL that was fine. The FastAPI server answers it with 503.
 
 | Tool | What it does |
 |---|---|
@@ -89,7 +95,7 @@ Every integration exposes the same small toolset. Results are compact JSON, and 
 | `describe_table` | Columns, types, keys, comments and sample values for the named tables |
 | `search_schema` | Finds tables and columns relevant to a question |
 | `validate_sql` | Checks SQL and returns the rewritten form, errors and "did you mean" hints |
-| `run_sql` | Validates and runs SQL, returning rows with a `truncated` flag at `max_rows` |
+| `run_sql` | Validates and runs SQL, returning rows with an exact `truncated` flag: QueryPilot fetches one row past `max_rows`, so `truncated` means more rows matched |
 | `ask_database` | Natural language → validated SQL → rows (only when an LLM generator is configured) |
 
 **MCP** (Claude Code, Claude Desktop, Cursor, VS Code, Windsurf):
@@ -626,6 +632,7 @@ QueryPilot validates SQL before execution with:
 - single-statement enforcement
 - SELECT-only read-only policy
 - blocked keyword detection
+- writes hidden anywhere in the query, including CTEs and `SELECT ... INTO` inside `UNION` branches, plus locking reads (`FOR UPDATE`, `FOR SHARE`, SQL Server `UPDLOCK`-style hints), checked against a regression corpus of published read-only bypasses (`tests/test_readonly_bypass.py`)
 - known table checks
 - column checks where feasible
 - allowed/blocked table policy
@@ -871,6 +878,7 @@ cost_guard:
   price_per_tib: 6.25            # BigQuery on-demand USD per TiB (the default)
   credits_per_hour: 1            # time-billed warehouses: cost = run time x credits x price
   price_per_credit: 3.0
+  on_estimate_error: deny        # the default: a query the warehouse can't estimate doesn't run
 ```
 
 | Engine | Estimate | Enforced by |
@@ -895,7 +903,9 @@ Where the guard is set: `cost_guard:` in querypilot.yaml, `QueryPilot.connect(..
 
 The BigQuery path is tested against the real `google-cloud-bigquery` and `sqlalchemy-bigquery` code with the HTTP faked (`tests/test_drivers_contract.py`): the dry run is a dry-run job (jobs.insert), the run carries `maximumBytesBilled`, and bytes processed and billed come from the job's statistics. The Trino path runs against a real Trino in CI.
 
-Limits: an estimate that fails (a permissions error on EXPLAIN, for example) lets the query run, where BigQuery's job cap still applies. Databricks sizes are table-level statistics, so partition pruning does not shrink them; a table without statistics gives no estimate. Engines without an estimate (SQLite, Postgres, DuckDB, MySQL) run unguarded.
+The guard fails closed. When the estimate itself fails (a permissions error on EXPLAIN, or a dry run that errors), the query is refused, and the reason comes back as feedback. Set `on_estimate_error: allow` to run such queries unguarded; BigQuery's job cap still applies there.
+
+Limits: Databricks sizes are table-level statistics, so partition pruning does not shrink them; a table without statistics gives no estimate. Engines without an estimate (SQLite, Postgres, DuckDB, MySQL) run unguarded.
 
 ## Current Scope
 
@@ -918,4 +928,4 @@ Shipped in 0.2.0:
 
 ## Roadmap
 
-The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers and SSH tunnels, failing closed when a cost estimate fails, and filtering the proxy's catalog queries per identity.
+The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers and SSH tunnels, Codex hooks, and filtering the proxy's catalog queries per identity. The hardening plan, with sources, is in [docs/research/hardening-2026-12.md](docs/research/hardening-2026-12.md).

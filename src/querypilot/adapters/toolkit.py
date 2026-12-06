@@ -23,6 +23,7 @@ from querypilot.core.limits import (
 )
 from querypilot.core.types import ColumnSchema, DatabaseSchema, TableSchema
 from querypilot.execution.cost import CostLimitError
+from querypilot.execution.errors import UPSTREAM, UpstreamError, classify_error
 from querypilot.metrics.compiler import TIME_GRAINS, MetricError
 from querypilot.validation.feedback import (
     clean_error,
@@ -357,18 +358,23 @@ class QueryPilotToolkit:
             raise
         except CostLimitError as exc:
             # Rejected before it ran: what it would scan, the cap, and how to narrow it.
-            return _error(str(exc), exc.hints)
+            return _error(str(exc), exc.hints, kind="cost")
         except ValueError as exc:
             errors = self._public_errors(precheck.errors or [str(exc).removeprefix("SQL validation failed: ")])
-            return _error(f"SQL validation failed: {'; '.join(errors)}", self._hints(errors, sql))
+            return _error(f"SQL validation failed: {'; '.join(errors)}", self._hints(errors, sql), kind="validation")
         except Exception as exc:  # noqa: BLE001 - database errors go back to the model
+            failure = classify_error(exc)
+            if failure.kind == UPSTREAM:
+                return _upstream_error(exc, failure.retryable)
             # Cleaned, with stored values redacted, plus "did you mean" hints.
             lines = describe_db_error(exc, self.visible_schema(), sql)
-            return _error(lines[0], lines[1:])
+            return _error(lines[0], lines[1:], kind=failure.kind)
 
         shown_sql, row_note = public_sql(sql, result.sql, result.access_policy)
         payload: dict[str, Any] = {"ok": True, "sql": shown_sql}
-        payload.update(self._rows_payload(result.rows, budget_used=len(shown_sql or "")))
+        payload.update(
+            self._rows_payload(result.rows, budget_used=len(shown_sql or ""), truncated=result.truncated)
+        )
         payload["warnings"] = [clean_error(warning) for warning in precheck.warnings]
         _add_scan(payload, result.bytes_scanned, result.warehouse_cost_usd)
         _add_note(payload, row_note)
@@ -380,6 +386,8 @@ class QueryPilotToolkit:
             answer = self.querypilot.ask(question)
         except ResultSizeLimitError:
             raise
+        except UpstreamError as exc:
+            return _error(clean_error(str(exc)), [_UPSTREAM_HINT], kind=UPSTREAM, retryable=exc.retryable)
         except ValueError as exc:
             message = clean_error(str(exc))
             hints = [
@@ -393,7 +401,9 @@ class QueryPilotToolkit:
             answer.generated_sql or answer.sql, answer.sql, answer.access_policy
         )
         payload: dict[str, Any] = {"ok": True, "sql": shown_sql}
-        payload.update(self._rows_payload(answer.rows, budget_used=len(shown_sql or "")))
+        payload.update(
+            self._rows_payload(answer.rows, budget_used=len(shown_sql or ""), truncated=answer.truncated)
+        )
         payload["explanation"] = answer.explanation
         payload["warnings"] = [clean_error(warning) for warning in answer.validation.warnings]
         if answer.tier is not None:
@@ -466,7 +476,9 @@ class QueryPilotToolkit:
 
     # ------------------------------------------------------------------ helpers
 
-    def _rows_payload(self, rows: list[dict[str, Any]], *, budget_used: int) -> dict[str, Any]:
+    def _rows_payload(
+        self, rows: list[dict[str, Any]], *, budget_used: int, truncated: bool | None = None
+    ) -> dict[str, Any]:
         columns = list(rows[0].keys()) if rows else []
         budget = max(self.max_payload_chars - budget_used - 600, 0)
         shown: list[list[Any]] = []
@@ -487,10 +499,13 @@ class QueryPilotToolkit:
         max_rows = self.querypilot.config.max_rows
         row_count = len(rows)
         notes = []
-        hit_limit = row_count >= max_rows
+        # Exact when QueryPilot ran the query (it fetches one row past the cap); otherwise
+        # a result that reaches the cap may have been cut.
+        hit_limit = truncated if truncated is not None else row_count >= max_rows
         if hit_limit:
+            more = "more rows matched" if truncated is not None else "more rows may exist"
             notes.append(
-                f"Results stopped at the {max_rows}-row limit, so more rows may exist. "
+                f"Results stopped at the {max_rows}-row limit, so {more}. "
                 "Aggregate (COUNT, SUM, GROUP BY) or add filters instead of paging through rows."
             )
         if len(shown) < row_count:
@@ -729,8 +744,36 @@ def _add_scan(payload: dict[str, Any], bytes_scanned: int | None, cost_usd: floa
         payload["warehouse_cost_usd"] = cost_usd
 
 
-def _error(message: str, hints: list[str] | None = None) -> dict[str, Any]:
-    return {"ok": False, "error": message, "hints": list(hints or [])}
+def _error(
+    message: str, hints: list[str] | None = None, *, kind: str | None = None, retryable: bool | None = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"ok": False, "error": message, "hints": list(hints or [])}
+    if kind is not None:
+        # validation | policy | cost | database | timeout | upstream: only "database",
+        # "validation" and "cost" are about the SQL; "upstream" is not.
+        payload["kind"] = kind
+    if retryable is not None:
+        payload["retryable"] = retryable
+    return payload
+
+
+_UPSTREAM_HINT = (
+    "This is a connection or warehouse-service failure, not a problem with the SQL: "
+    "don't change the query. Try again later, or tell the user the database is unreachable."
+)
+
+
+def _upstream_error(exc: BaseException, retryable: bool) -> dict[str, Any]:
+    # Connection errors can name hosts and users: the agent gets the class only, the
+    # audit log and the caller's exception keep the details.
+    original = getattr(exc, "orig", None) or exc
+    return _error(
+        f"Upstream failure (not a SQL error): the database connection or service failed "
+        f"({type(original).__name__}).",
+        [_UPSTREAM_HINT],
+        kind=UPSTREAM,
+        retryable=retryable,
+    )
 
 
 def _object_schema(properties: dict[str, Any]) -> dict[str, Any]:

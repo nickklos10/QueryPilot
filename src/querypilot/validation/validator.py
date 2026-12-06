@@ -127,7 +127,9 @@ class SQLValidator:
             )
 
         non_readonly_operation = _non_readonly_operation(expression)
-        if isinstance(expression, exp.Select) and non_readonly_operation is not None:
+        # Every query shape, set operations included: a write in one UNION branch's CTE
+        # is as much a write as one in a plain SELECT.
+        if is_query and non_readonly_operation is not None:
             readonly = False
             operation_error = (
                 f"SQL contains a non-read-only operation: {non_readonly_operation}"
@@ -385,9 +387,21 @@ class SQLValidator:
             )
         }
 
-        rewritten_sql, limit_applied = _apply_limit(expression, self.config.max_rows, self.config.dialect)
-        if parameters:
+        try:
+            rewritten_sql, limit_applied = _apply_limit(expression, self.config.max_rows, self.config.dialect)
+        except Exception as exc:  # noqa: BLE001 - SQL the generator can't render is refused, not run
+            if not errors:
+                rewrite_error = f"SQL could not be rewritten for {self.config.dialect}: {type(exc).__name__}"
+                errors.append(rewrite_error)
+                blocked_reason = blocked_reason or rewrite_error
+            rewritten_sql, limit_applied = None, False
+        fetch_sql = None
+        if limit_applied and rewritten_sql is not None:
+            # One row past the cap tells a cut result from one that just fits.
+            fetch_sql, _ = _apply_limit(expression, self.config.max_rows + 1, self.config.dialect)
+        if parameters and rewritten_sql is not None:
             rewritten_sql = bind_style(rewritten_sql)
+            fetch_sql = bind_style(fetch_sql) if fetch_sql is not None else None
         checks.append(
             PolicyCheck(
                 name="row_limit",
@@ -407,6 +421,7 @@ class SQLValidator:
             columns=columns,
             limit_applied=limit_applied,
             rewritten_sql=rewritten_sql if not errors else None,
+            fetch_sql=fetch_sql if not errors else None,
             risk_level=risk_level,
             blocked_reason=blocked_reason,
             policy_checks=checks,
@@ -434,11 +449,26 @@ def _non_readonly_operation(expression: exp.Expression) -> str | None:
         exp.Update,
     )
     for node in expression.walk():
+        if isinstance(node, exp.Lock):
+            # FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE take row locks: a read-only
+            # transaction refuses them, but engines that rely on rollback alone would
+            # hold the locks (and block writers) until the rollback.
+            return "locking read (FOR UPDATE / FOR SHARE)"
+        if isinstance(node, exp.WithTableHint) and _LOCKING_HINTS & set(
+            re.findall(r"[a-z]+", node.sql().lower())
+        ):
+            return f"locking table hint ({node.sql()})"
         if node is expression:
             continue
         if isinstance(node, blocked_types):
             return type(node).__name__.upper()
     return None
+
+
+# SQL Server table hints that take or hold locks (NOLOCK and READPAST only read).
+_LOCKING_HINTS = frozenset(
+    {"updlock", "xlock", "tablock", "tablockx", "holdlock", "paglock", "rowlock", "serializable", "repeatableread"}
+)
 
 
 def _function_policy_error(

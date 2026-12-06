@@ -54,6 +54,7 @@ from querypilot.execution.cost import (
     check_scan,
     estimate_scan,
 )
+from querypilot.execution.errors import UPSTREAM, UpstreamError, classify_error
 from querypilot.execution.formatter import explain_result
 from querypilot.execution.runner import execute
 from querypilot.execution.shape import SHAPE_FEEDBACK, shape_issues
@@ -458,7 +459,7 @@ class QueryPilot:
                 executed=False,
                 access_policy=validation.access_policy,
                 error=f"Cost guard: {exc}",
-                bytes_scanned=exc.estimate.bytes_scanned,
+                bytes_scanned=exc.estimate.bytes_scanned if exc.estimate else None,
             )
             raise
         result.rows = self._apply_masking(result.rows, validation)
@@ -507,6 +508,8 @@ class QueryPilot:
                 bytes_scanned=run.rejected_bytes,
                 **_tier_fields(run),
             )
+            if run.error_kind == UPSTREAM:
+                raise UpstreamError(run.error)
             raise ValueError(run.error or "SQL validation failed: unknown validation error")
 
         generated = run.generated
@@ -537,6 +540,7 @@ class QueryPilot:
             sql=result.sql,
             generated_sql=generated.sql,
             rows=result.rows,
+            truncated=result.truncated,
             explanation=explanation,
             validation=validation,
             execution_time_ms=result.execution_time_ms,
@@ -706,12 +710,21 @@ class QueryPilot:
                         run.execute_ms += _elapsed_ms(started)
                         run.failure = "execution"
                         run.error = run.audit_error = f"Cost guard: {exc}"
-                        run.rejected_bytes = exc.estimate.bytes_scanned
+                        run.rejected_bytes = exc.estimate.bytes_scanned if exc.estimate else None
                         run.cost_rejections += 1
                         feedback = exc.feedback
                         outcome = "execution"
                     except Exception as exc:  # noqa: BLE001 - database errors become feedback
                         run.execute_ms += _elapsed_ms(started)
+                        if classify_error(exc).kind == UPSTREAM:
+                            # Not the SQL's fault: a repair would only "fix" SQL that was fine.
+                            run.failure, run.error_kind = "execution", UPSTREAM
+                            run.error = (
+                                "Upstream failure (not a SQL error): the database connection or "
+                                f"service failed ({type(getattr(exc, 'orig', None) or exc).__name__})."
+                            )
+                            run.audit_error = f"Upstream failure: {clean_db_message(exc)}"
+                            return run
                         # The model's own SQL, not the rewritten one: redaction keeps its
                         # names and literals but not row-filter values.
                         lines = describe_db_error(exc, hint_schema, sql)
@@ -963,12 +976,25 @@ class QueryPilot:
         assert validation.rewritten_sql is not None
         role = self.identity.db_role if self.identity is not None else None
         guard = self.config.cost_guard
-        sql, params = validation.rewritten_sql, validation.parameters
-        scan = estimate_scan(self.connector, sql, params, role=role) if guard.caps else None
+        # With the row cap applied, one extra row is fetched and dropped below, so
+        # ``truncated`` is exact; the reported SQL is the capped one.
+        sql, params = validation.fetch_sql or validation.rewritten_sql, validation.parameters
+        scan = (
+            estimate_scan(self.connector, sql, params, role=role, on_error=guard.on_estimate_error)
+            if guard.caps
+            else None
+        )
         rejection = check_scan(scan, guard)
         if rejection is not None:
             raise rejection
         result = execute(self.connector, sql, params, role=role)
+        if validation.fetch_sql is not None:
+            result.sql = validation.rewritten_sql
+            cap = self.config.max_rows
+            if len(result.rows) > cap:
+                result.rows = result.rows[:cap]
+                result.row_count = cap
+                result.truncated = True
         connector = self.connector
         processed, billed = connector.scanned_bytes() if isinstance(connector, BaseConnector) else (None, None)
         return attach_cost(
@@ -1166,6 +1192,9 @@ class _GenerationRun:
     # ``audit_error`` is the unredacted version for audit records and evals.
     error: str | None = None
     audit_error: str | None = None
+    # "upstream" when the run stopped on a connection or warehouse-service failure:
+    # not repaired, not escalated, raised as ``UpstreamError``.
+    error_kind: str | None = None
     repair_attempts: int = 0
     # Misspelled columns renamed without a model call (validation.autofix).
     deterministic_repairs: int = 0

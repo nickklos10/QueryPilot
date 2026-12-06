@@ -234,6 +234,10 @@ class ValidationResult(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+    # What actually runs when the row cap was applied: ``rewritten_sql`` with one row
+    # more than the cap, so a result that reaches the cap is known to be cut, not
+    # guessed. Not part of the public result.
+    fetch_sql: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class ScanEstimate(BaseModel):
@@ -260,6 +264,8 @@ class QueryResult(BaseModel):
     sql: str
     rows: list[dict] = Field(default_factory=list)
     row_count: int
+    # True when the row cap cut the result: more rows matched than were returned.
+    truncated: bool = False
     execution_time_ms: int
     access_policy: dict = Field(default_factory=dict)
     # Warehouse cost guards (``cost_guard``): bytes the query scanned (billed bytes
@@ -278,6 +284,8 @@ class QueryPilotAnswer(BaseModel):
     # The SQL as the generator wrote it.
     generated_sql: str | None = None
     rows: list[dict] = Field(default_factory=list)
+    # True when the row cap cut the result: more rows matched than were returned.
+    truncated: bool = False
     explanation: str
     validation: ValidationResult
     execution_time_ms: int

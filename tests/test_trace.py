@@ -543,6 +543,35 @@ def test_hook_ignores_other_tools_and_never_raises(tmp_path) -> None:
     assert "Traceback" in (tmp_path / "hook-errors.log").read_text()
 
 
+def test_guard_fails_closed_when_it_errors(tmp_path, monkeypatch) -> None:
+    from querypilot.trace import hooks
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("corrupt cache")
+
+    monkeypatch.setattr(hooks, "run_hook", broken)
+    payload = json.dumps({"tool_name": FOUNDRY_SQL_TOOL, "tool_input": {"sqlQuery": "SELECT 1"}})
+
+    guarded = HookOptions(audit_log=tmp_path / "audit.jsonl", guard=True)
+    out = io.StringIO()
+    assert main_hook("pre", guarded, stdin=io.StringIO(payload), stdout=out) == 0
+    decision = json.loads(out.getvalue())["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "RuntimeError" in decision["permissionDecisionReason"] and "--fail-open" in decision["permissionDecisionReason"]
+    assert "corrupt cache" in (tmp_path / "hook-errors.log").read_text()
+
+    # --fail-open, logging-only hooks and post events never deny.
+    for event, options in [
+        ("pre", HookOptions(audit_log=tmp_path / "audit.jsonl", guard=True, fail_open=True)),
+        ("pre", HookOptions(audit_log=tmp_path / "audit.jsonl")),
+        ("post", guarded),
+    ]:
+        out = io.StringIO()
+        assert main_hook(event, options, stdin=io.StringIO(payload), stdout=out) == 0
+        assert out.getvalue() == ""
+    assert "--fail-open" in HookOptions(guard=True, fail_open=True).cli_args()
+
+
 def test_hook_subprocess_round_trip(tmp_path) -> None:
     audit = tmp_path / "audit.jsonl"
     cache = tmp_path / "cache.json"

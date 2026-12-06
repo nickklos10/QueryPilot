@@ -84,7 +84,7 @@ Object types are not fetched; their schemas come from `view_foundry_object_type`
 
 Replayed over the Foundry history (12,957 dataset SQL calls, July to December 2026), fetching schemas from the API lets the guard check 10,197 queries instead of 8,701. It blocks 17 of 9,421 checked successes (0.18%) instead of 61 of 8,087 (0.75%), and stops 148 of the 326 unresolved-column failures instead of 126. Before this release the replay blocked 65 of 8,040 (0.81%) and stopped 125. 68 of the 415 dataset refs could not be fetched (a deleted dataset or no access with the token both look the same) and were left unjudged. The replay judges past queries against today's schemas, so some of the extra catches are columns that existed then.
 
-Hooks never fail a tool call: every exception is caught and logged to `hook-errors.log` next to the audit log, and the hook prints nothing.
+Every exception in a hook is caught and logged to `hook-errors.log` next to the audit log. Logging hooks (PostToolUse, and PreToolUse without `--guard`) never affect the tool call. The guard fails closed: if it errors while checking a query, it denies that query. The reason names the error and the log, so the user can fix it. Install with `--fail-open` to let unchecked queries run instead. A hook that Claude Code kills on its timeout still lets the tool run; the guard's own network calls are capped at 5 seconds to stay well inside it.
 
 ## `trace doctor`
 

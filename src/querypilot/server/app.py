@@ -30,7 +30,10 @@ from querypilot.core.limits import (
 from querypilot.core.types import ValidationResult
 from querypilot.evals.pipeline import run_case
 from querypilot.evals.suite import BenchmarkCase, BenchmarkSuite
+from querypilot.execution.errors import TIMEOUT, UPSTREAM, UpstreamError, classify_error
 from querypilot.validation.feedback import clean_error, public_errors
+
+_UPSTREAM_DETAIL = "The database is unreachable or failed upstream; the SQL was not the problem."
 
 _bearer = HTTPBearer(auto_error=False)
 _Credentials = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
@@ -141,6 +144,8 @@ def create_app(
             answer = scoped_qp.ask(request.question)
         except (GenerationBusyError, InputSizeLimitError, ResultSizeLimitError):
             raise
+        except UpstreamError as exc:
+            raise HTTPException(status_code=503, detail=_UPSTREAM_DETAIL) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Could not answer the database question.") from exc
         except Exception as exc:
@@ -153,6 +158,7 @@ def create_app(
             "sql": sql,
             "generated_sql": answer.generated_sql,
             "rows": answer.rows,
+            "truncated": answer.truncated,
             "explanation": answer.explanation,
             "validation": _public_validation(generated_sql, answer.validation),
             "execution_time_ms": answer.execution_time_ms,
@@ -205,6 +211,11 @@ def create_app(
         except ResultSizeLimitError:
             raise
         except Exception as exc:
+            kind = classify_error(exc).kind
+            if kind == UPSTREAM:
+                raise HTTPException(status_code=503, detail=_UPSTREAM_DETAIL) from exc
+            if kind == TIMEOUT:
+                raise HTTPException(status_code=400, detail="SQL execution timed out.") from exc
             raise HTTPException(status_code=400, detail="SQL execution failed.") from exc
         sql, note = public_sql(request.sql, result.sql, result.access_policy)
         return {
@@ -212,6 +223,7 @@ def create_app(
             "sql": sql,
             "rows": result.rows,
             "row_count": result.row_count,
+            "truncated": result.truncated,
             "execution_time_ms": result.execution_time_ms,
             "note": note,
             "data_is_untrusted": True,

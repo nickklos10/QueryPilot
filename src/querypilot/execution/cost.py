@@ -27,7 +27,7 @@ _SELECT_FEWER = "Select only the columns you need: columnar warehouses read (and
 class CostLimitError(RuntimeError):
     """A query the cost guard rejected before it ran; ``str(exc)`` is the feedback."""
 
-    def __init__(self, message: str, *, estimate: ScanEstimate, hints: list[str] | None = None) -> None:
+    def __init__(self, message: str, *, estimate: ScanEstimate | None, hints: list[str] | None = None) -> None:
         super().__init__(message)
         self.estimate = estimate
         self.hints = list(hints or [])
@@ -36,6 +36,13 @@ class CostLimitError(RuntimeError):
     def feedback(self) -> list[str]:
         """The message and hints as repair feedback lines."""
         return [str(self), *(f"Hint: {hint}" for hint in self.hints)]
+
+
+class CostEstimateError(CostLimitError):
+    """A query refused because the warehouse could not estimate it (``on_estimate_error: deny``)."""
+
+    def __init__(self, message: str, *, hints: list[str] | None = None) -> None:
+        super().__init__(message, estimate=None, hints=hints)
 
 
 def over_cap(estimate: ScanEstimate, settings: CostGuardSettings) -> bool:
@@ -55,22 +62,46 @@ def check_scan(estimate: ScanEstimate | None, settings: CostGuardSettings) -> Co
 
 
 def estimate_scan(
-    connector: Any, sql: str, params: Mapping[str, Any] | None = None, *, role: str | None = None
+    connector: Any,
+    sql: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    role: str | None = None,
+    on_error: str = "allow",
 ) -> ScanEstimate | None:
-    """The connector's estimate for ``sql``, or None when it gives none or the estimate fails.
+    """The connector's estimate for ``sql``, or None when the engine gives none.
 
-    A failed estimate does not block the query: BigQuery still enforces the
-    byte cap on the job, and an EXPLAIN that fails would usually fail to run too.
+    When the estimate itself fails (EXPLAIN or the dry run raises), ``on_error``
+    decides: "deny" raises ``CostEstimateError`` so the query does not run
+    unguarded; "allow" logs it and returns None.
     """
     estimator = getattr(connector, "estimate_scan", None)
     if estimator is None:
         return None
     try:
         estimate = estimator(sql, params, role=role)
-    except Exception as exc:  # noqa: BLE001 - an estimate is best effort
-        logger.warning("Could not estimate the query's scan: %s", exc)
+    except Exception as exc:
+        reason = _first_line(exc)
+        if on_error == "deny":
+            raise CostEstimateError(
+                f"The warehouse could not estimate this query's scan, so the cost guard did not run it: {reason}",
+                hints=[
+                    "If the SQL is wrong, the same error would stop the query: fix it and try again.",
+                    (
+                        "If the estimate is failing for every query (e.g. no permission to EXPLAIN), set "
+                        "cost_guard.on_estimate_error: allow to run queries the warehouse can't estimate."
+                    ),
+                ],
+            ) from exc
+        logger.warning("Could not estimate the query's scan: %s", reason)
         return None
     return estimate if isinstance(estimate, ScanEstimate) else None
+
+
+def _first_line(exc: Exception) -> str:
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    text = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+    return text[:300]
 
 
 def attach_cost(
