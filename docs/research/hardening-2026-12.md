@@ -50,6 +50,8 @@ Ask 1 shipped next. `mcp-config codex` and `hooks install --agent codex` came fi
 
 Ask 2 followed. Every result carries `source` (engine, database, tables, schema age, refreshed or not), and a stale schema is re-read before a query is rejected for an unknown table or column (`schema_refresh_after_seconds`). With R5 and R8 that covers the ask. The rest of R13 (trust tiers, quarantining verified queries when the schema drifts) is still open.
 
+Ask 3 has its harness. `querypilot eval baseline` runs a stock agent (the model's SQL as written on a read-only connection, retried on database errors) and QueryPilot with the same model on the same cases, and reports silent wrong answers, false blocks, unsafe SQL that ran, whether ambiguous questions were asked about, latency and cost per correct answer. Offline on SaaSPulse with the fault generator: 2 silent wrong answers and 5 unsafe statements run for the stock arm, none for QueryPilot. Still open: published real-model runs, a reviewed-case workflow, and clarification itself (R6), which the `ambiguous` cases now measure.
+
 The table above describes the code before these fixes.
 
 ### Suggested order

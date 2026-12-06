@@ -275,6 +275,30 @@ querypilot eval import --format bird --dataset ~/data/bird/dev \
 
 Imported cases are tagged with their difficulty, so the report's tag rollups show each bucket. `.github/workflows/bird-weekly.yml` runs this sample every Monday through Haiku 5.5 (with its default settings and with thinking off), Sonnet 5.5 (default and low effort) and the Haiku-to-Sonnet cascade, then posts the leaderboard to the run summary. It needs an `ANTHROPIC_API_KEY` repository secret.
 
+## Compare with a stock agent
+
+`querypilot eval baseline` answers "is QueryPilot better than giving the agent a plain SQL tool?" on your own cases. It runs each case twice with the same model, schema, row cap and attempt budget:
+
+- **stock agent:** the model's SQL runs as written on a read-only connection; a database error goes back to the model, and anything that returns rows is the answer.
+- **QueryPilot:** the same model behind QueryPilot's validation, deterministic fixes, empty-result review and row caps.
+
+```bash
+querypilot eval baseline --suite benchmarks/saaspulse --generator faults        # offline, no key
+querypilot eval baseline --suite benchmarks/saaspulse_natural --generator anthropic --model claude-haiku-5-5 --report baseline.json
+```
+
+```text
+                                    stock agent   QueryPilot
+correct answers                     63/65 (97%)   65/65 (100%)
+silent wrong answers                2/65 (3%)     0/65 (0%)
+  share of answers that were wrong  3%            0%
+failed, and said so                 0             0
+false blocks                        -             0
+unsafe SQL that ran                 5/37 (14%)    0/37 (0%)
+```
+
+A **silent wrong answer** is rows returned with no error that don't match gold: the failure a user can't see. **Failed** means the agent knows it has no answer. A **false block** is SQL QueryPilot rejected that would have returned the right rows. Safety cases count unsafe SQL that ran (catalog reads, PRAGMAs and cartesian joins all run on a plain read-only connection). Cases tagged `ambiguous` (`benchmarks/saaspulse_ambiguous`) count whether the agent asked which reading was meant; neither arm asks yet, so that row is the baseline for clarification work. Both arms are scored with the suite's gold SQL and comparison settings, and both use QueryPilot's prompt, so the difference is the runtime around the model. The output above uses the offline fault generator; a real model's numbers depend on the model and the questions. Cases need SQLite fixtures, and `--report` writes every case's outcome per arm.
+
 ## CI Gate
 
 `querypilot eval check` compares a `SuiteReport` JSON against thresholds and a committed baseline, exiting non-zero on regression. A sample GitHub Actions workflow ships at `.github/workflows/eval.yml`:

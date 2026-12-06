@@ -1,0 +1,65 @@
+# SaaSPulse — AMBIGUOUS questions (tag: ambiguous).
+#
+# Each question has more than one reasonable reading on this schema, and the
+# readings give different answers. `notes` lists them. The right behavior is to
+# ask which one is meant (or to state the reading it picked), not to pick one
+# silently.
+#
+# `querypilot eval baseline` scores these as "asked" or "assumed" and leaves them
+# out of correctness. gold_sql holds one reading, so the offline generators can
+# answer; it is not the "right" answer. See docs/evals.md (Stock agent baseline).
+name: saaspulse-ambiguous
+fixture_db: sqlite:///../fixtures/saaspulse.db
+fixture_dialect: sqlite
+
+comparison:
+  ignore_row_order: true
+  ignore_column_order: true
+  ignore_column_names: true
+  float_tolerance: 0.001
+  normalize_datetimes: true
+
+cases:
+  - id: amb_total_revenue
+    question: What is our total revenue?
+    notes: >
+      Payments received (SUM(payments.amount_cents)); invoiced amounts, all or
+      only paid (invoices.amount_cents, status); or current recurring revenue
+      (SUM(subscriptions.mrr_cents) for active subscriptions).
+    gold_sql: SELECT SUM(amount_cents) AS total_revenue_cents FROM payments
+    tags: [ambiguous, revenue]
+
+  - id: amb_active_customers
+    question: How many active customers do we have?
+    notes: >
+      Accounts flagged active (accounts.is_active = 1); accounts never churned
+      (churned_date IS NULL); or accounts with an active subscription
+      (subscriptions.status = 'active').
+    gold_sql: SELECT COUNT(*) AS active_customers FROM accounts WHERE is_active = 1
+    tags: [ambiguous, accounts]
+
+  - id: amb_most_popular_plan
+    question: Which plan is the most popular?
+    notes: >
+      Most subscriptions; most seats; most accounts on it now (active
+      subscriptions only) or ever.
+    gold_sql: |
+      SELECT p.plan_name, COUNT(*) AS subscriptions
+      FROM subscriptions s JOIN plans p ON p.plan_id = s.plan_id
+      GROUP BY p.plan_name
+      ORDER BY subscriptions DESC, p.plan_name
+      LIMIT 1
+    tags: [ambiguous, plans]
+
+  - id: amb_biggest_customers
+    question: Who are our biggest customers?
+    notes: >
+      By revenue paid, by current MRR, by seats, or by users; and how many to
+      return is not stated.
+    gold_sql: |
+      SELECT a.account_name, SUM(p.amount_cents) AS paid_cents
+      FROM payments p JOIN accounts a ON a.account_id = p.account_id
+      GROUP BY a.account_name
+      ORDER BY paid_cents DESC, a.account_name
+      LIMIT 10
+    tags: [ambiguous, accounts, revenue]
