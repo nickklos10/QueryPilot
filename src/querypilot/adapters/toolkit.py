@@ -350,9 +350,9 @@ class QueryPilotToolkit:
     def _run_sql(self, arguments: dict[str, Any]) -> dict[str, Any]:
         sql = _string_argument(arguments, "sql", aliases=("query",))
         qp = self.querypilot
-        precheck = qp.validator.validate(sql, qp.get_schema())
         try:
-            # execute_sql validates again, writes the audit record and applies masking.
+            # execute_sql validates (re-reading a stale schema for unknown names), writes
+            # the audit record and applies masking.
             result = qp.execute_sql(sql)
         except ResultSizeLimitError:
             raise
@@ -360,6 +360,8 @@ class QueryPilotToolkit:
             # Rejected before it ran: what it would scan, the cap, and how to narrow it.
             return _error(str(exc), exc.hints, kind="cost")
         except ValueError as exc:
+            # Validated again against the schema execute_sql decided with (possibly just re-read).
+            precheck = qp.validator.validate(sql, qp.get_schema())
             errors = self._public_errors(precheck.errors or [str(exc).removeprefix("SQL validation failed: ")])
             return _error(f"SQL validation failed: {'; '.join(errors)}", self._hints(errors, sql), kind="validation")
         except Exception as exc:  # noqa: BLE001 - database errors go back to the model
@@ -375,8 +377,9 @@ class QueryPilotToolkit:
         payload.update(
             self._rows_payload(result.rows, budget_used=len(shown_sql or ""), truncated=result.truncated)
         )
-        payload["warnings"] = [clean_error(warning) for warning in precheck.warnings]
+        payload["warnings"] = [clean_error(warning) for warning in qp.validator.validate(sql, qp.get_schema()).warnings]
         _add_scan(payload, result.bytes_scanned, result.warehouse_cost_usd)
+        _add_source(payload, result.source)
         _add_note(payload, row_note)
         return _with_note_last(payload)
 
@@ -413,6 +416,7 @@ class QueryPilotToolkit:
         if answer.vote is not None and answer.vote.selected:
             payload["vote"] = f"{answer.vote.agreeing} of {answer.vote.samples} samples agreed"
         _add_scan(payload, answer.bytes_scanned, answer.warehouse_cost_usd)
+        _add_source(payload, answer.source)
         _add_note(payload, row_note)
         return _with_note_last(payload)
 
@@ -742,6 +746,12 @@ def _add_scan(payload: dict[str, Any], bytes_scanned: int | None, cost_usd: floa
         payload["bytes_scanned"] = bytes_scanned
     if cost_usd is not None:
         payload["warehouse_cost_usd"] = cost_usd
+
+
+def _add_source(payload: dict[str, Any], source) -> None:
+    """Where the rows came from: engine, database, tables read, and the schema's age."""
+    if source is not None:
+        payload["source"] = source.model_dump(mode="json", exclude_none=True)
 
 
 def _error(

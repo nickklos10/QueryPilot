@@ -102,6 +102,10 @@ class QueryPilotConfig(BaseModel):
     # Result-shape checks (all-NULL columns, duplicate rows, join fan-out): a flagged
     # result gets one review and escalates a cascade on the shape trigger.
     result_checks: bool = True
+    # A query that names a table or column the cached schema lacks re-reads the
+    # schema and is validated again, when the cache is older than this many
+    # seconds. 0 turns it off.
+    schema_refresh_after_seconds: float = Field(default=60.0, ge=0)
     safety_policy: SafetyPolicy = Field(default_factory=SafetyPolicy)
     access_policy: AccessPolicy = Field(default_factory=AccessPolicy)
     cost_guard: CostGuardSettings = Field(default_factory=CostGuardSettings)

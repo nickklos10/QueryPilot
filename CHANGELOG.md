@@ -46,6 +46,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Every result says where it came from.** `QueryResult.source`,
+  `QueryPilotAnswer.source`, `run_sql`/`ask_database` tool results and the
+  FastAPI responses carry `source`: engine, database, tables read, when the
+  schema was read and whether it was just refreshed. Hosts, users, passwords
+  and URL options are left out.
+- **A stale schema is re-read before a rejection.** A query naming a table or
+  column the cached schema lacks re-reads the schema when the cache is older
+  than `schema_refresh_after_seconds` (default 60; 0 turns it off) and is
+  validated again. Only rejections made of unknown names trigger it. A failed
+  re-read keeps the cached schema. `ValidationResult.schema_refreshed` and the
+  audit record say when it happened.
 - **Codex support.** `querypilot mcp-config codex` prints a
   `[mcp_servers.querypilot]` table for Codex's `config.toml`. A database URL
   with a password is forwarded from the environment with `env_vars` instead of

@@ -85,6 +85,8 @@ class ProjectConfig(BaseModel):
     schema_token_budget: int = Field(default=6000, ge=0)
     # Result-shape checks (all-NULL columns, duplicate rows, join fan-out).
     result_checks: bool = True
+    # Re-read a schema older than this before rejecting an unknown table or column; 0: off.
+    schema_refresh_after_seconds: float = Field(default=60.0, ge=0)
     access_policy: AccessPolicy | None = None
     generator: GeneratorSettings = Field(default_factory=GeneratorSettings)
     verified: VerifiedSettings = Field(default_factory=VerifiedSettings)
@@ -188,6 +190,7 @@ def connect_project(config: ProjectConfig, **overrides: Any):
         "sample_values": config.sample_values,
         "schema_token_budget": config.schema_token_budget,
         "result_checks": config.result_checks,
+        "schema_refresh_after_seconds": config.schema_refresh_after_seconds,
         "cost_guard": config.cost_guard,
     }
     kwargs.update({key: value for key, value in overrides.items() if value is not None})

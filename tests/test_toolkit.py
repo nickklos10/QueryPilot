@@ -176,8 +176,12 @@ def test_run_sql_returns_compact_rows(demo_db_url: str) -> None:
         "truncated": False,
         "data_is_untrusted": True,
         "warnings": [],
+        "source": result["source"],
     }
     assert result["sql"].endswith("LIMIT 100")
+    source = result["source"]
+    assert (source["engine"], source["dialect"], source["tables"]) == ("sqlite", "sqlite", ["customers"])
+    assert source["schema_refreshed"] is False and "schema_loaded_at" in source
 
 
 def test_run_sql_flags_row_limit(demo_db_url: str) -> None:
