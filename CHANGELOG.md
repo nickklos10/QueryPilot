@@ -6,6 +6,44 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **Writes hidden in a set operation passed validation.** The read-only check
+  ran only when the top-level statement was a plain SELECT. A `DELETE` in a CTE
+  inside a `UNION` branch, or `SELECT ... INTO` in one, was accepted. On
+  Postgres the read-only transaction still refused it; engines that rely on
+  rollback alone did not have that second layer. Every query shape is now
+  checked.
+- **Locking reads are refused.** `FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE
+  MODE` and SQL Server lock hints (`UPDLOCK`, `TABLOCKX`, `HOLDLOCK`, ...) took
+  row locks that engines without a read-only transaction would hold until the
+  rollback.
+- **SQL the dialect can't render is refused** instead of raising out of the
+  validator.
+- **A read-only bypass regression corpus** (`tests/test_readonly_bypass.py`)
+  covers 21 published techniques in 9 dialects, plus engine-specific ones, and
+  lookalikes that must stay valid.
+
+### Changed
+
+- **The cost guard fails closed.** When the warehouse can't estimate a query
+  (EXPLAIN or the dry run fails), the query is refused with the reason as
+  repair feedback. `cost_guard.on_estimate_error: allow` restores the old
+  behaviour.
+- **The `hooks` guard fails closed.** If the guard itself errors, it denies the
+  query and says why. Install with `--fail-open` to let unchecked queries run.
+- **`truncated` is exact.** QueryPilot fetches one row past `max_rows` and drops
+  it, so `truncated` means more rows matched. A result of exactly `max_rows`
+  rows is no longer reported as cut. `QueryResult`, `QueryPilotAnswer`,
+  `run_sql`, `ask_database`, and the FastAPI `/execute-sql` and `/ask` responses
+  carry it.
+- **Every failure has a kind.** Tool errors carry `kind` (`validation`,
+  `database`, `cost`, `timeout`, `upstream`) and, for upstream failures,
+  `retryable`. A connection, network, authentication or warehouse-service
+  failure is no longer sent back to the model as a SQL error. `ask` stops
+  without repairing and raises `UpstreamError` (a `ValueError`). Tools return
+  it without host details. The FastAPI server answers 503.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

@@ -247,7 +247,26 @@ def test_database_errors_become_payloads(demo_db_url: str) -> None:
     result = qp.handle_tool_call("run_sql", {"sql": "SELECT customer_name FROM customers"})
 
     assert result["ok"] is False
-    assert result["error"] == "Database error: connection reset by peer"
+    # A dropped connection is not the SQL's fault: no "did you mean", no host details.
+    assert result["kind"] == "upstream" and result["retryable"] is True
+    assert result["error"] == (
+        "Upstream failure (not a SQL error): the database connection or service failed (RuntimeError)."
+    )
+    assert "don't change the query" in result["hints"][0]
+
+
+def test_sql_errors_are_kind_database(demo_db_url: str) -> None:
+    qp = QueryPilot.connect(demo_db_url)
+
+    def explode(sql: str):
+        raise RuntimeError('column "nme" does not exist')
+
+    qp.connector.execute_readonly = explode
+    result = qp.handle_tool_call("run_sql", {"sql": "SELECT customer_name FROM customers"})
+    assert result["ok"] is False and result["kind"] == "database"
+    assert result["error"].startswith("Database error:")
+    invalid = qp.handle_tool_call("run_sql", {"sql": "SELECT nope FROM customers"})
+    assert invalid["kind"] == "validation"
 
 
 def test_validate_sql_is_compact(demo_db_url: str) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -53,6 +54,10 @@ class CostGuardSettings(BaseModel):
     # Snowflake warehouse every query runs on (USE WAREHOUSE): a dedicated small
     # one per agent keeps its spend apart and bounded.
     warehouse: str | None = None
+    # What happens when the warehouse can't estimate a query (EXPLAIN or the dry run
+    # fails): "deny" refuses it with the reason as repair feedback; "allow" runs it
+    # unguarded (BigQuery's maximum_bytes_billed still applies there).
+    on_estimate_error: Literal["deny", "allow"] = "deny"
 
     @field_validator("max_bytes_scanned", mode="before")
     @classmethod

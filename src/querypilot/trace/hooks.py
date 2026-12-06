@@ -75,6 +75,9 @@ class HookOptions:
     tools: list[str] = field(default_factory=list)
     # With guard and FOUNDRY_HOST/FOUNDRY_TOKEN set: fetch schemas from Foundry's API.
     fetch_schemas: bool = True
+    # With guard: when the guard itself fails (a bug, a corrupt cache), deny the query
+    # (fail closed, the default) or let it run unchecked (fail open).
+    fail_open: bool = False
 
     @property
     def registry(self) -> ToolRegistry:
@@ -96,6 +99,8 @@ class HookOptions:
             args += ["--tool", tool]
         if not self.fetch_schemas:
             args.append("--no-fetch-schemas")
+        if self.fail_open:
+            args.append("--fail-open")
         return args
 
     @property
@@ -415,15 +420,34 @@ def main_hook(event: str, options: HookOptions, stdin=None, stdout=None) -> int:
         output = run_hook(event, payload, options) if isinstance(payload, dict) else None
         if output:
             stdout.write(json.dumps(output))
-    except Exception:  # noqa: BLE001 - a logging hook must never fail the tool call
+    except Exception as exc:  # noqa: BLE001 - logged; only the guard's decision depends on it
+        log = options.audit_log.parent / "hook-errors.log"
         try:
-            log = options.audit_log.parent / "hook-errors.log"
             log.parent.mkdir(parents=True, exist_ok=True)
             with log.open("a", encoding="utf-8") as handle:
                 handle.write(f"{datetime.now(UTC).isoformat()} {event}\n{traceback.format_exc()}\n")
         except OSError:
             pass
+        # Logging hooks never fail the tool call. The guard fails closed: a query it
+        # could not check is denied, unless it was installed with --fail-open.
+        if event == "pre" and options.guard and not options.fail_open:
+            stdout.write(json.dumps(guard_error_decision(exc, log)))
     return 0
+
+
+def guard_error_decision(exc: BaseException, log: Path) -> dict:
+    """The PreToolUse denial for a query the guard could not check."""
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": (
+                f"The QueryPilot guard failed ({type(exc).__name__}), so the query was not run. "
+                f"Details are in {log}. Ask the user to fix the guard, or to reinstall it with "
+                "`querypilot hooks install --guard --fail-open` to let unchecked queries run."
+            ),
+        }
+    }
 
 
 def options_from_args(args) -> HookOptions:
@@ -438,4 +462,5 @@ def options_from_args(args) -> HookOptions:
         max_star_columns=getattr(args, "max_star_columns", DEFAULT_MAX_STAR_COLUMNS),
         tools=list(args.tool or []),
         fetch_schemas=not getattr(args, "no_fetch_schemas", False),
+        fail_open=bool(getattr(args, "fail_open", False)),
     )

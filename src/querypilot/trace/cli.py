@@ -331,6 +331,11 @@ def _add_hook_options(parser: argparse.ArgumentParser) -> None:
         help="With --guard: never fetch schemas from Foundry's API, even with FOUNDRY_HOST and FOUNDRY_TOKEN set.",
     )
     parser.add_argument(
+        "--fail-open",
+        action="store_true",
+        help="With --guard: when the guard itself errors, let the query run unchecked instead of denying it.",
+    )
+    parser.add_argument(
         "--max-star-columns",
         type=int,
         default=DEFAULT_MAX_STAR_COLUMNS,

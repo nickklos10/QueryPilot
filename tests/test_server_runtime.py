@@ -246,3 +246,20 @@ def test_model_request_budget_is_shared_by_http_requests(demo_db_url: str, monke
 
     assert client.post("/generate-sql", json=request).status_code == 200
     assert client.post("/generate-sql", json=request).status_code == 429
+
+
+def test_server_reports_truncation_and_upstream_failures(demo_db_url: str) -> None:
+    from querypilot import QueryPilot
+
+    qp = QueryPilot.connect(demo_db_url, max_rows=2)
+    client = TestClient(create_app(querypilot=qp))
+    body = client.post("/execute-sql", json={"sql": "SELECT customer_name FROM customers"}).json()
+    assert body["truncated"] is True and body["row_count"] == 2
+
+    def down(sql: str, *args, **kwargs):
+        raise ConnectionResetError("connection reset by peer")
+
+    qp.connector.execute_readonly = down
+    response = client.post("/execute-sql", json={"sql": "SELECT customer_name FROM customers"})
+    assert response.status_code == 503
+    assert "not the problem" in response.json()["detail"]

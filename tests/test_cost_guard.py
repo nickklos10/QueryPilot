@@ -421,6 +421,43 @@ def test_toolkit_returns_the_rejection_as_repairable_feedback(tmp_path: Path) ->
     assert ok["ok"] is True and ok["bytes_scanned"] == 1 * GB and ok["warehouse_cost_usd"] > 0
 
 
+class DryRunDenied(FakeClient):
+    """A client whose dry runs fail (no permission), while queries still run."""
+
+    def query(self, sql: str, job_config: QueryJobConfig) -> Job:
+        raise PermissionError("Access Denied: bigquery.jobs.create permission\nsecond line")
+
+
+def test_a_failed_estimate_denies_the_query_by_default(tmp_path: Path) -> None:
+    warehouse = Warehouse(full_scan_unless_filtered, DryRunDenied())
+    qp = client(tmp_path, warehouse, max_bytes_scanned="5 GB")
+
+    with pytest.raises(CostLimitError) as caught:
+        qp.execute_sql("SELECT user_id FROM events")
+
+    assert str(caught.value) == (
+        "The warehouse could not estimate this query's scan, so the cost guard did not run it: "
+        "PermissionError: Access Denied: bigquery.jobs.create permission"
+    )
+    assert any("on_estimate_error: allow" in hint for hint in caught.value.hints)
+    assert warehouse.executed == []
+    record = qp.get_audit_records(1)[0]
+    assert record.executed is False and record.bytes_scanned is None
+    # The agent toolkit gets it as feedback, not an exception.
+    rejected = qp.toolkit().dispatch("run_sql", {"sql": "SELECT user_id FROM events"})
+    assert rejected["ok"] is False and rejected["error"].startswith("The warehouse could not estimate")
+
+
+def test_on_estimate_error_allow_runs_the_query_unguarded(tmp_path: Path) -> None:
+    warehouse = Warehouse(full_scan_unless_filtered, DryRunDenied())
+    qp = client(tmp_path, warehouse, max_bytes_scanned="5 GB", on_estimate_error="allow")
+
+    result = qp.execute_sql("SELECT user_id, amount FROM events")
+
+    assert len(result.rows) == 3
+    assert warehouse.client.caps_seen == [5 * GB]  # BigQuery still enforces the cap on the job
+
+
 def test_eval_report_carries_bytes_scanned_and_warehouse_cost(tmp_path: Path) -> None:
     warehouse = Warehouse(full_scan_unless_filtered)
     url = make_db(tmp_path / "wh.db")
