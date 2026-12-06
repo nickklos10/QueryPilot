@@ -25,7 +25,7 @@ from querypilot.project import (
     resolve_generator_name,
 )
 
-MCP_CLIENTS = ("claude-code", "claude-desktop", "cursor", "vscode", "windsurf")
+MCP_CLIENTS = ("claude-code", "claude-desktop", "codex", "cursor", "vscode", "windsurf")
 DEMO_DB_FILENAME = "querypilot-demo.db"
 _MAX_CELL_WIDTH = 40
 
@@ -252,7 +252,9 @@ def run_mcp_config(args: argparse.Namespace) -> int:
             "Set QUERYPILOT_DATABASE_URL in the MCP host environment before launching the server.",
             file=sys.stderr,
         )
-    print(render_mcp_config(args.client, command, command_args, env))
+    # Codex can forward a variable from its own environment instead of storing the value.
+    forward = ["QUERYPILOT_DATABASE_URL"] if args.database_url and _private_database_url(args.database_url) else []
+    print(render_mcp_config(args.client, command, command_args, env, forward_env=forward))
     if args.runner == "uvx" and not shutil.which("uvx"):
         print(
             "\nNote: uvx was not found on PATH. Install uv (https://docs.astral.sh/uv/) "
@@ -317,11 +319,20 @@ def _private_database_url(value: str) -> bool:
     )
 
 
-def render_mcp_config(client: str, command: str, command_args: list[str], env: dict[str, str]) -> str:
+def render_mcp_config(
+    client: str,
+    command: str,
+    command_args: list[str],
+    env: dict[str, str],
+    *,
+    forward_env: list[str] | None = None,
+) -> str:
     env = {
         key: value for key, value in env.items()
         if key != "QUERYPILOT_DATABASE_URL" or not _private_database_url(value)
     }
+    if client == "codex":
+        return _codex_toml(command, command_args, env, forward_env or [])
     if client == "claude-code":
         env_flags = " ".join(f"--env {key}={shlex.quote(value)}" for key, value in env.items())
         launch = " ".join(shlex.quote(part) for part in [command, *command_args])
@@ -465,6 +476,27 @@ def _absolute_sqlite_url(database_url: str, base: Path | None = None) -> str:
     if base is not None and not resolved.is_absolute():
         resolved = base / resolved
     return prefix + str(resolved.resolve())
+
+
+def _codex_toml(command: str, command_args: list[str], env: dict[str, str], forward_env: list[str]) -> str:
+    """A ``[mcp_servers.querypilot]`` table for Codex's config.toml.
+
+    JSON string escapes are valid TOML basic strings, so ``json.dumps`` quotes values.
+    """
+    lines = [
+        "# Add to ~/.codex/config.toml (or .codex/config.toml in a trusted project).",
+        "[mcp_servers.querypilot]",
+        f"command = {json.dumps(command)}",
+        "args = [" + ", ".join(json.dumps(arg) for arg in command_args) + "]",
+        # The first uvx run downloads QueryPilot; Codex's default 10 s start-up timeout is too short.
+        "startup_timeout_sec = 60",
+    ]
+    if forward_env:
+        lines.append("env_vars = [" + ", ".join(json.dumps(name) for name in forward_env) + "]")
+    if env:
+        lines += ["", "[mcp_servers.querypilot.env]"]
+        lines += [f"{key} = {json.dumps(value)}" for key, value in env.items()]
+    return "\n".join(lines)
 
 
 def _mcp_launch_command(runner: str) -> tuple[str, list[str]]:

@@ -1,7 +1,9 @@
-"""Claude Code hooks that log query-tool calls live and, opt-in, guard them.
+"""Claude Code and Codex hooks that log query-tool calls live and, opt-in, guard them.
 
 ``querypilot hooks install`` adds PostToolUse and PostToolUseFailure hooks (and
-a PreToolUse hook with ``--guard``) to a Claude Code settings file. Each hook
+a PreToolUse hook with ``--guard``) to a Claude Code settings file, or, with
+``--agent codex``, PostToolUse (and PreToolUse) hooks to a Codex ``hooks.json``.
+Both agents send the same payload fields and accept the same deny output. Each hook
 runs ``python -m querypilot hooks run <event>``, which reads the hook payload
 on stdin and:
 
@@ -46,6 +48,9 @@ from querypilot.trace.transcript import (
 
 HOOK_MARKER = "querypilot hooks run"
 SCOPES = ("user", "project", "local")
+CLAUDE_CODE = "claude-code"
+CODEX = "codex"
+AGENTS = (CLAUDE_CODE, CODEX)
 _STATE_TTL_SECONDS = 6 * 3600
 
 
@@ -53,10 +58,17 @@ def default_audit_log() -> Path:
     return querypilot_home() / "trace" / "audit.jsonl"
 
 
-def settings_path(scope: str, project_dir: str | Path | None = None) -> Path:
+def settings_path(scope: str, project_dir: str | Path | None = None, agent: str = CLAUDE_CODE) -> Path:
+    base = Path(project_dir or os.getcwd())
+    if agent == CODEX:
+        # Codex reads hooks from $CODEX_HOME/hooks.json and a trusted project's .codex/hooks.json.
+        if scope == "user":
+            return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser() / "hooks.json"
+        if scope == "project":
+            return base / ".codex" / "hooks.json"
+        raise ValueError("Codex has no local hooks file; use --scope user or --scope project.")
     if scope == "user":
         return Path.home() / ".claude" / "settings.json"
-    base = Path(project_dir or os.getcwd())
     return base / ".claude" / ("settings.json" if scope == "project" else "settings.local.json")
 
 
@@ -78,6 +90,8 @@ class HookOptions:
     # With guard: when the guard itself fails (a bug, a corrupt cache), deny the query
     # (fail closed, the default) or let it run unchecked (fail open).
     fail_open: bool = False
+    # The agent the hooks are installed in: claude-code or codex.
+    agent: str = CLAUDE_CODE
 
     @property
     def registry(self) -> ToolRegistry:
@@ -101,6 +115,8 @@ class HookOptions:
             args.append("--no-fetch-schemas")
         if self.fail_open:
             args.append("--fail-open")
+        if self.agent != CLAUDE_CODE:
+            args += ["--agent", self.agent]
         return args
 
     @property
@@ -116,9 +132,13 @@ def hook_command(event: str, options: HookOptions, python: str | None = None) ->
     return " ".join(shlex.quote(part) for part in parts)
 
 
-def tool_matcher(names: list[str]) -> str:
-    """Claude Code treats a matcher of [A-Za-z0-9_|-] as an exact list, anything else as a regex."""
-    if all(re.fullmatch(r"[\w-]+", name) for name in names):
+def tool_matcher(names: list[str], *, regex: bool = False) -> str:
+    """Claude Code treats a matcher of [A-Za-z0-9_|-] as an exact list, anything else as a regex.
+
+    Codex always treats it as an unanchored regex (``regex=True``), so the
+    alternatives are anchored there to keep ``run_sql`` from matching ``run_sql_v2``.
+    """
+    if not regex and all(re.fullmatch(r"[\w-]+", name) for name in names):
         return "|".join(names)
     alternatives = [re.sub(r"([.+?^${}()\[\]\\])", r"\\\1", name).replace("*", ".*") for name in names]
     return "^(?:" + "|".join(alternatives) + ")$"
@@ -128,9 +148,12 @@ def install_hooks(path: Path, options: HookOptions, *, python: str | None = None
     settings = _read_settings(path)
     hooks = _remove_ours(settings.get("hooks") or {})
     registry = options.registry
-    all_tools = tool_matcher(registry.tool_names())
-    query_tools = tool_matcher([spec.name for spec in registry.query_tools])
-    events = [("PostToolUse", "post", all_tools), ("PostToolUseFailure", "post-failure", all_tools)]
+    codex = options.agent == CODEX
+    all_tools = tool_matcher(registry.tool_names(), regex=codex)
+    query_tools = tool_matcher([spec.name for spec in registry.query_tools], regex=codex)
+    events = [("PostToolUse", "post", all_tools)]
+    if not codex:  # Codex has no failure event: PostToolUse runs for failed calls too.
+        events.append(("PostToolUseFailure", "post-failure", all_tools))
     if options.guard:
         events.insert(0, ("PreToolUse", "pre", query_tools))
     for event, name, matcher in events:
@@ -235,13 +258,12 @@ def run_hook(event: str, payload: dict, options: HookOptions) -> dict | None:
     if event == "post-failure":
         text, is_error = str(payload.get("error") or "tool call failed"), True
     else:
-        response = payload.get("tool_response")
-        text = result_text(response.get("content") if isinstance(response, dict) and "content" in response else response)
-        is_error = bool(isinstance(response, dict) and response.get("isError"))
+        text, is_error = tool_response_text(payload.get("tool_response"))
     call.apply_result(text, is_error=is_error, ended_at=now)
 
     record = to_audit_record(call)
     record.details["source"] = "hook"
+    record.details["agent"] = options.agent
     record.details["duration_ms"] = call.duration_ms
     JSONLAuditSink(options.audit_log).write(record)
 
@@ -249,6 +271,24 @@ def run_hook(event: str, payload: dict, options: HookOptions) -> dict | None:
     if state.dirty:
         state.save(options.state_path)
     return output
+
+
+def tool_response_text(response) -> tuple[str, bool]:
+    """The text of an MCP tool result and whether it failed.
+
+    Claude Code sends the MCP ``CallToolResult`` (``content``, ``isError``) or
+    the bare content. Codex sends the call result too, which can arrive wrapped
+    as ``{"Ok": result}`` or ``{"Err": message}``.
+    """
+    if isinstance(response, dict) and len(response) == 1:
+        if "Err" in response:
+            return str(response["Err"] or "tool call failed"), True
+        if "Ok" in response:
+            response = response["Ok"]
+    if isinstance(response, dict) and "content" in response:
+        failed = bool(response.get("isError") or response.get("is_error"))
+        return result_text(response["content"]), failed
+    return result_text(response), False
 
 
 def _pre(payload: dict, tool_input: dict, spec, options: HookOptions, state: _State) -> dict | None:
@@ -305,7 +345,7 @@ def _pre(payload: dict, tool_input: dict, spec, options: HookOptions, state: _St
     )
     record = to_audit_record(call)
     record.valid = False
-    record.details.update({"source": "hook", "guard_rule": decision.rule})
+    record.details.update({"source": "hook", "agent": options.agent, "guard_rule": decision.rule})
     JSONLAuditSink(options.audit_log).write(record)
     return {
         "hookSpecificOutput": {
@@ -463,4 +503,5 @@ def options_from_args(args) -> HookOptions:
         tools=list(args.tool or []),
         fetch_schemas=not getattr(args, "no_fetch_schemas", False),
         fail_open=bool(getattr(args, "fail_open", False)),
+        agent=getattr(args, "agent", None) or CLAUDE_CODE,
     )

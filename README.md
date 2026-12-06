@@ -98,12 +98,13 @@ In `ask`, an upstream failure stops the repair loop instead of asking the model 
 | `run_sql` | Validates and runs SQL, returning rows with an exact `truncated` flag: QueryPilot fetches one row past `max_rows`, so `truncated` means more rows matched |
 | `ask_database` | Natural language → validated SQL → rows (only when an LLM generator is configured) |
 
-**MCP** (Claude Code, Claude Desktop, Cursor, VS Code, Windsurf):
+**MCP** (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf):
 
 ```bash
 querypilot mcp-config claude-code --db postgresql://analyst@db/prod
 # claude mcp add querypilot --env QUERYPILOT_DATABASE_URL=... -- /path/to/uvx --from 'querypilot[mcp]' querypilot mcp
 querypilot mcp-config cursor --db sqlite:///app.db   # prints the mcpServers JSON block
+querypilot mcp-config codex --db sqlite:///app.db    # prints a [mcp_servers.querypilot] table for ~/.codex/config.toml
 ```
 
 The generated config uses the absolute path to `uvx`, which avoids the common `spawn uvx ENOENT` failure. Pass `--runner python` to launch the current environment instead. Every tool carries the MCP `readOnlyHint` annotation. `querypilot mcp --transport streamable-http --port 8000` serves the same tools on loopback. For remote clients, place an authenticated HTTPS gateway in front of the local listener.
@@ -159,13 +160,14 @@ Driver handshakes, `SET`/`SHOW` of formatting settings, and catalog queries for 
 
 ## Watch the SQL your agent already runs: `querypilot trace` and `hooks`
 
-Some query tools can't sit behind QueryPilot, for example Palantir Foundry's MCP SQL tool. For those, QueryPilot reads what the agent did instead, so the agent doesn't make the same mistake twice: the guard remembers every schema the agent has seen and checks the next query against it, and the doctor turns past failures into hints for the next session. `trace import` pairs every query tool call in Claude Code transcripts with its result. `hooks install` logs new calls live. `trace doctor` reports the failure rate by class, retry chains, latency and stalls, and says for each problem whether it is best fixed in the tool, the prompt, or the data:
+Some query tools can't sit behind QueryPilot, for example Palantir Foundry's MCP SQL tool. For those, QueryPilot reads what the agent did instead, so the agent doesn't make the same mistake twice: the guard remembers every schema the agent has seen and checks the next query against it, and the doctor turns past failures into hints for the next session. `trace import` pairs every query tool call in Claude Code transcripts with its result. `hooks install` logs new calls live, in Claude Code or, with `--agent codex`, in Codex. `trace doctor` reports the failure rate by class, retry chains, latency and stalls, and says for each problem whether it is best fixed in the tool, the prompt, or the data:
 
 ```bash
 querypilot trace doctor                        # reads ~/.claude/projects
 querypilot trace doctor --output report.md     # redacted, shareable
 querypilot trace doctor --since 7d             # weekly health report
 querypilot hooks install --guard --max-rows 200
+querypilot hooks install --agent codex --guard    # ~/.codex/hooks.json; trust it in Codex's /hooks
 ```
 
 With `--guard`, a PreToolUse hook validates each query against schemas cached from the agent's own schema calls. It denies unknown columns with a "did you mean" reply before the query reaches the warehouse, blocks date arithmetic on DATE columns stored as epoch milliseconds, enforces a row cap, and asks for named columns instead of `SELECT *` on wide datasets. With `FOUNDRY_HOST` and `FOUNDRY_TOKEN` set, it fetches a dataset's schema from Foundry's API before the first query on it, and refetches a cached schema before blocking on it, so a rebuilt dataset never blocks a valid query. Ontology SQL (`query_ontology_using_sql`, the Ontology MCP's `ontology-sql`) and `query_ontology_objects` are checked too, against `view_foundry_object_type` schemas, and the `foundry` dialect sends back functions Ontology SQL rejects, with `IF()` rewritten as `CASE WHEN`. Foundry's tools are mapped by default; map any other with `--tool NAME=SQL_FIELD[:DIALECT]`. Recovered retry chains export to `eval replay` as a regression suite. See [docs/trace.md](docs/trace.md) and the [first Foundry report](docs/trace-doctor-foundry-2026-10-21.md).
@@ -928,4 +930,4 @@ Shipped in 0.2.0:
 
 ## Roadmap
 
-The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers and SSH tunnels, Codex hooks, and filtering the proxy's catalog queries per identity. The hardening plan, with sources, is in [docs/research/hardening-2026-12.md](docs/research/hardening-2026-12.md).
+The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers and SSH tunnels, a Databricks walkthrough run in Claude Code and Codex, and filtering the proxy's catalog queries per identity. The hardening plan, with sources, is in [docs/research/hardening-2026-12.md](docs/research/hardening-2026-12.md).
