@@ -44,6 +44,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without repairing and raises `UpstreamError` (a `ValueError`). Tools return
   it without host details. The FastAPI server answers 503.
 
+### Added
+
+- **Codex support.** `querypilot mcp-config codex` prints a
+  `[mcp_servers.querypilot]` table for Codex's `config.toml`. A database URL
+  with a password is forwarded from the environment with `env_vars` instead of
+  being written to the file. `querypilot hooks install --agent codex` writes
+  PreToolUse (with `--guard`) and PostToolUse hooks to `$CODEX_HOME/hooks.json`
+  (`--scope project`: `.codex/hooks.json`). Codex has no failure event, so
+  failed calls are logged from PostToolUse. Codex runs the hooks only after you
+  trust them in `/hooks`. Audit records now say which agent made the call
+  (`details.agent`).
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

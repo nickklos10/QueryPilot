@@ -30,7 +30,13 @@ querypilot eval replay --audit-jsonl chains.jsonl --fixture-db sqlite:///mirror.
 querypilot hooks install                       # ~/.claude/settings.json; --scope project|local, or --settings PATH
 querypilot hooks install --guard --max-rows 200   # with FOUNDRY_HOST and FOUNDRY_TOKEN set, schemas come from the API
 querypilot hooks uninstall
+
+# The same hooks in Codex (PreToolUse + PostToolUse; Codex has no failure event)
+querypilot hooks install --agent codex --guard   # $CODEX_HOME/hooks.json (default ~/.codex); --scope project: .codex/hooks.json
+querypilot hooks uninstall --agent codex
 ```
+
+Codex skips a new or changed hook until you trust it: start Codex, run `/hooks` and trust the QueryPilot entries. Its matchers are always regular expressions, so the installed matcher is anchored (`^(?:...)$`). A failed call reaches PostToolUse with the MCP result's `isError` set, and is logged like a PostToolUseFailure call in Claude Code. Every audit record names the agent in `details.agent`. `trace import` reads Claude Code transcripts only: Codex's session format is not a stable interface, so Codex calls are logged by the hooks.
 
 Other tools are mapped with `--tool NAME=SQL_FIELD[:DIALECT[:ROW_LIMIT_FIELD]]`, where `NAME` may be a glob, for example `--tool 'mcp__warehouse__*=query:snowflake'`. These tools are always included:
 

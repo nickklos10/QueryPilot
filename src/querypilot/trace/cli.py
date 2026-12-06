@@ -5,7 +5,14 @@ import logging
 import sys
 from pathlib import Path
 
-from querypilot.trace.hooks import DEFAULT_MAX_STAR_COLUMNS, SCOPES, default_audit_log
+from querypilot.trace.hooks import (
+    AGENTS,
+    CLAUDE_CODE,
+    CODEX,
+    DEFAULT_MAX_STAR_COLUMNS,
+    SCOPES,
+    default_audit_log,
+)
 
 DEFAULT_TRANSCRIPTS = "~/.claude/projects"
 
@@ -82,11 +89,11 @@ def add_trace_parser(subparsers) -> None:
 
 def add_hooks_parser(subparsers) -> None:
     hooks_parser = subparsers.add_parser(
-        "hooks", help="Install Claude Code hooks that log (and optionally guard) query tool calls."
+        "hooks", help="Install Claude Code or Codex hooks that log (and optionally guard) query tool calls."
     )
     hooks_sub = hooks_parser.add_subparsers(dest="hooks_command", required=True)
 
-    install = hooks_sub.add_parser("install", help="Add QueryPilot hooks to a Claude Code settings file.")
+    install = hooks_sub.add_parser("install", help="Add QueryPilot hooks to a Claude Code or Codex hooks file.")
     _add_scope_args(install)
     _add_hook_options(install)
     install.add_argument("--dry-run", action="store_true", help="Print the settings instead of writing them.")
@@ -94,8 +101,9 @@ def add_hooks_parser(subparsers) -> None:
     uninstall = hooks_sub.add_parser("uninstall", help="Remove QueryPilot hooks from a settings file.")
     _add_scope_args(uninstall)
 
-    run = hooks_sub.add_parser("run", help="Handle one hook event (Claude Code calls this).")
+    run = hooks_sub.add_parser("run", help="Handle one hook event (the agent calls this).")
     run.add_argument("event", choices=("pre", "post", "post-failure"))
+    _add_agent_arg(run)
     _add_hook_options(run)
 
 
@@ -119,7 +127,10 @@ def run_hooks(args: argparse.Namespace) -> int:
 
     if args.hooks_command == "run":
         return main_hook(args.event, options_from_args(args))
-    path = Path(args.settings).expanduser() if args.settings else settings_path(args.scope)
+    try:
+        path = Path(args.settings).expanduser() if args.settings else settings_path(args.scope, agent=args.agent)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.hooks_command == "uninstall":
         removed = uninstall_hooks(path)
         print(f"Removed {removed} QueryPilot hook(s) from {path}" if removed else f"No QueryPilot hooks in {path}")
@@ -143,7 +154,13 @@ def run_hooks(args: argparse.Namespace) -> int:
     print(f"Installed QueryPilot hooks ({mode}) in {path}")
     print(f"  audit log: {options.audit_log}")
     print("  tools: " + ", ".join(options.registry.tool_names()))
-    print("Restart Claude Code (or run /hooks) to load them. Remove with: querypilot hooks uninstall")
+    if options.agent == CODEX:
+        print(
+            "Codex skips hooks until you trust them: start Codex, run /hooks and trust the QueryPilot "
+            "entries. Remove with: querypilot hooks uninstall --agent codex"
+        )
+    else:
+        print("Restart Claude Code (or run /hooks) to load them. Remove with: querypilot hooks uninstall")
     return 0
 
 
@@ -298,14 +315,22 @@ def _add_tool_arg(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_scope_args(parser: argparse.ArgumentParser) -> None:
+    _add_agent_arg(parser)
     parser.add_argument(
         "--scope",
         choices=SCOPES,
         default="user",
-        help="user: ~/.claude/settings.json (default); project: .claude/settings.json; "
-        "local: .claude/settings.local.json.",
+        help="Claude Code: user ~/.claude/settings.json (default), project .claude/settings.json, "
+        "local .claude/settings.local.json. Codex: user $CODEX_HOME/hooks.json (default ~/.codex), "
+        "project .codex/hooks.json.",
     )
-    parser.add_argument("--settings", default=None, help="Explicit settings file (overrides --scope).")
+    parser.add_argument("--settings", default=None, help="Explicit settings or hooks file (overrides --scope).")
+
+
+def _add_agent_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--agent", choices=AGENTS, default=CLAUDE_CODE, help="The coding agent the hooks are for (default: claude-code)."
+    )
 
 
 def _add_hook_options(parser: argparse.ArgumentParser) -> None:
