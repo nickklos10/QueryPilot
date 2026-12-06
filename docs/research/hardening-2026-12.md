@@ -68,6 +68,49 @@ The table above describes the code before these fixes.
 
 ---
 
+## Production-readiness additions
+
+These are the items to finish before calling QueryPilot production-ready. P1–P3 are the product priorities. P4–P11 come from a comparison with NVIDIA Auto Ontology that you shared: its claims and links are summarized here, not independently re-checked. "Today" is the state of `main` with this PR's fixes.
+
+### Priorities
+
+| # | Addition | Today | What to build | Related | Effort |
+|---|---|---|---|---|---|
+| **P1** | **First-class Codex support, and one workflow shown across Claude Code, Codex, Foundry MCP and Databricks SQL** | `querypilot mcp` works in any MCP client. `trace`/`hooks` read only Claude Code. Databricks has a connector and `EXPLAIN COST`, but no live test. | (1) `mcp-config codex` writes the `[mcp_servers.querypilot]` TOML. (2) `hooks install --agent codex` writes `.codex/hooks.json`; Codex's PreToolUse/PostToolUse use nearly the same JSON as Claude Code, and the guard already returns an explicit deny. (3) `trace import` reads Codex session logs. (4) A Databricks profile: guard the Databricks SQL MCP tools (`execute_sql`, `execute_sql_read_only`, `poll_sql_result`), map the statement API's `truncated` and `FAILED` states, and add a live Databricks test where credentials exist. (5) `examples/08_cross_agent/`: the same question, policy and audit log through each of the four, with a script that shows matching audit records. | R10, R5, R8 | M–L |
+| **P2** | **Inspectable results and failures**: source, executed SQL, completeness, refresh-before-reject, upstream vs SQL | Done here: exact `truncated`, and `kind`/`retryable` on every failure. Already there: executed SQL in `run_sql`. Refresh-before-reject exists only in the Foundry hooks guard. | (1) A `source` block on every result: connection name, dialect, catalog and schema, tables read, schema fingerprint and age, `verified_id` / `metric` / generated (the trust tier). (2) Refresh before reject in the core validator: on an unknown table or column, introspect just the referenced tables once (rate-limited) and validate again before refusing. (3) The same fields in the audit record and in `trace doctor`. | R13, R5, R8 | M |
+| **P3** | **Prove the improvement on real, reviewed questions against stock agents** | Evals score QueryPilot's own generators against gold SQL, with latency and cost per correct answer. No stock-agent arm, no review workflow, no clarification or false-block metrics. | (1) `eval compare`: the same reviewed cases through (a) a stock agent with a raw SQL tool (the Claude Agent SDK or Codex plus a plain `execute_sql` MCP) and (b) the same agent with QueryPilot's tools. (2) Reviewed cases: `eval review` turns audit logs and `trace` chains into cases that a person marks correct, wrong, or should-have-asked. (3) Metrics per arm: correct; **silent wrong** (wrong answer, no warning); flagged wrong; **appropriate clarification** (asked when the case is marked ambiguous) versus unnecessary clarification; **false blocks** (a correct query refused); latency p50/p95; cost per correct answer. (4) A published scorecard in `benchmarks/results/`. | R15, R6, R7 | L |
+
+### Gaps against NVIDIA Auto Ontology
+
+| # | Addition | NVIDIA's approach (from your comparison) | Today | What to build | Effort |
+|---|---|---|---|---|---|
+| **P4** | **Draft the business model from schema, metadata and query history** | Drafts concepts, synonyms and relationships, e.g. which tables `customer` and `invoice` map to | `metrics init` drafts metrics from verified queries; `trace doctor` drafts hints and descriptions. No concepts or synonyms. | `querypilot model init`: draft entities, synonyms and join paths from foreign keys, column names and the audit/trace history, as a reviewable YAML next to `metrics:`. Synonyms feed schema search and the prompt. | M |
+| **P5** | **Certified, traceable metrics with import and export** | Review and certify definitions (e.g. paid revenue), trace them to source columns, and import or export as Apache Ossie YAML | A metrics layer exists, but with no certification state or lineage, and no interchange format | Add `certified_by`/`certified_at` and a column lineage view to metrics (`metrics show revenue`). Import and export Ossie YAML, and dbt semantic models if they're common among users. Only certified metrics are served without review. | M |
+| **P6** | **Catch SQL that runs but double-counts** | A join fan-out checker flags repeated rows before aggregation. In your invoice test, QueryPilot accepted a query that returned $280 where the correct total was $180. | The result-shape check flags fan-out only for plain joins without aggregation; the metric compiler refuses one-to-many joins. A `SUM` over a fan-out join passes. | A pre-execution check that walks join keys against primary keys and foreign keys. A `SUM`/`COUNT` over a table reached through a one-to-many join gets a warning, fed to the repair loop (R12). Optionally, a cheap runtime probe that compares `COUNT(*)` with `COUNT(DISTINCT pk)` of the aggregated table. Add the invoice case to the corpus. | S–M |
+| **P7** | **Ambiguity handling and clarifying questions** | Checks whether the data can answer the question, retrieves related definitions, and asks when enabled | Not built | `needs_clarification` from vote disagreement and unmapped terms (R6). An answerability check before generation ("no table holds churn reason"). An opt-in `clarify: true`. Scored in P3. | M |
+| **P8** | **A browser app for teams** | Chat, charts, a visual ontology editor, connection management and definition review | API, MCP and CLI only | Out of scope for the library. Instead, a thin review UI for the parts that need people: approving verified queries, certifying metrics, reviewing P3 cases. Serve it from `querypilot serve` behind admin auth. Leave chat and charts to existing clients. | L |
+| **P9** | **Accounts for a shared deployment** | Browser sign-in, SSO, roles, per-user API tokens that admins can revoke | Per-identity bearer tokens in `querypilot.yaml`; no OIDC or SSO on `main` (your comparison mentions local OIDC work) | OIDC/JWT validation for the HTTP and MCP servers, aligned with R4: issuer, audience, and claims mapped to `identities` and groups. Hashed, revocable personal tokens with expiry. An admin token list. | M |
+| **P10** | **Discover sensitive columns at setup** | Optional personal-data detection tags sensitive columns during ingestion | Sample values skip columns whose names look personal; enforcement runs at query time from configured rules | `querypilot init --scan-sensitive`: name and value-pattern detection (emails, phones, card numbers, government IDs, tokens) on a small sample. It proposes `blocked_columns` / `masking_rules` and `untrusted: true` (R3) for review; nothing is applied silently. | S–M |
+| **P11** | **Measure what the business model adds** | Runs the same model and questions with and without the ontology, showing which answers improved or got worse | `eval matrix` compares generators, not configurations | `eval compare --with querypilot.yaml --without hints,metrics,verified`: an ablation by configuration on the same cases, listing the cases each part fixed or broke. It shares its machinery with P3. | S |
+
+### Suggested order for production readiness
+
+1. **First (each a day or two):**
+   - P6, the double-counting check
+   - P2's `source` block and refresh-before-reject
+   - P11, configuration ablation
+   - P10, the sensitive-column scan
+2. **Next:**
+   - P1, Codex and Databricks, with the cross-agent demo
+   - P7, clarification
+   - P9, OIDC (together with R4)
+3. **Then:**
+   - P3, the stock-agent comparison on reviewed cases, as the headline proof
+   - P4 and P5, the business model and certified metrics
+   - P8, the review UI
+
+---
+
 ## 1. Ranked recommendations
 
 | # | Recommendation | Area | Why (evidence) | Impact | Effort | Concrete change in QueryPilot terms |
@@ -584,3 +627,11 @@ Status tags: [scraped] = full page retrieved; [excerpt] = search-result excerpt 
 - EvoSchema, 2603.10697. https://arxiv.org/abs/2603.10697
 - Design Patterns for Securing LLM Agents against Prompt Injections, 2506.08837. https://arxiv.org/abs/2506.08837
 - CaMeL: Defeating Prompt Injections by Design, 2503.18813. https://arxiv.org/abs/2503.18813
+
+### NVIDIA Auto Ontology (from the comparison you shared; not re-checked)
+
+- https://github.com/NVIDIA/auto-ontology
+- https://github.com/NVIDIA/auto-ontology/blob/main/docs/architecture.md
+- https://github.com/NVIDIA/auto-ontology/blob/main/docs/authentication.md
+- https://github.com/NVIDIA/auto-ontology/blob/main/auto_ontology/retrieval/text_to_sql/react/fanout.py
+- https://github.com/NVIDIA/auto-ontology-eval

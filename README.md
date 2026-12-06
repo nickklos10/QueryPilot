@@ -928,4 +928,4 @@ Shipped in 0.2.0:
 
 ## Roadmap
 
-The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers and SSH tunnels, Codex hooks, and filtering the proxy's catalog queries per identity. The hardening plan, with sources, is in [docs/research/hardening-2026-12.md](docs/research/hardening-2026-12.md).
+The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up, for production readiness: Codex and Databricks support with one workflow shown across agents, a `source` block and refresh-before-reject on every result, and a stock-agent comparison on reviewed questions. Then the double-counting check, clarification, and OIDC. The plan, with sources, is in [docs/research/hardening-2026-12.md](docs/research/hardening-2026-12.md#production-readiness-additions).
