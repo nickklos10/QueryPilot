@@ -35,6 +35,7 @@ from pathlib import Path
 
 from querypilot.audit.sinks import JSONLAuditSink
 from querypilot.trace.classify import BLOCKED, OK, result_header
+from querypilot.trace.databricks import parse_statement
 from querypilot.trace.schema_cache import SchemaCache, querypilot_home
 from querypilot.trace.tools import ToolRegistry, parse_tool_spec
 from querypilot.trace.transcript import (
@@ -221,7 +222,8 @@ def run_hook(event: str, payload: dict, options: HookOptions) -> dict | None:
     registry = options.registry
     spec = registry.query_spec(tool_name)
     is_schema = spec is None and registry.schema_spec(tool_name) is not None
-    if spec is None and not is_schema:
+    poll_field = registry.poll_field(tool_name) if spec is None and not is_schema else None
+    if spec is None and not is_schema and not poll_field:
         return None
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     call_id = str(payload.get("tool_use_id") or "")
@@ -234,6 +236,9 @@ def run_hook(event: str, payload: dict, options: HookOptions) -> dict | None:
         output = _pre(payload, tool_input, spec, options, state)
         state.save(options.state_path)
         return output
+
+    if poll_field:
+        return _finish_statement(event, payload, tool_input.get(poll_field), options, state)
 
     call = ToolCall(
         call_id=call_id or f"hook-{time.time_ns()}",
@@ -255,19 +260,70 @@ def run_hook(event: str, payload: dict, options: HookOptions) -> dict | None:
     elif started:
         call.duration_ms = round((time.time() - started) * 1000)
     call.started_at = datetime.fromtimestamp(started, UTC) if started else now
-    if event == "post-failure":
-        text, is_error = str(payload.get("error") or "tool call failed"), True
-    else:
-        text, is_error = tool_response_text(payload.get("tool_response"))
-    call.apply_result(text, is_error=is_error, ended_at=now)
+    text, is_error = _result(event, payload)
+    if not call.apply_result(text, is_error=is_error, ended_at=now) and call.statement_id:
+        # A Databricks statement still running: the poll that sees it finish logs it.
+        state.statements[call.statement_id] = {
+            "t": time.time(),
+            "started": call.started_at.timestamp(),
+            "call_id": call.call_id,
+            "tool": call.tool,
+            "session_id": call.session_id,
+            "thread": call.thread,
+            "sql": call.sql,
+            "dialect": call.dialect,
+            "params": call.params,
+        }
+        state.save(options.state_path)
+        return None
+    return _log_result(call, tool_input, text, options, state, is_schema=is_schema)
 
+
+def _result(event: str, payload: dict) -> tuple[str, bool]:
+    if event == "post-failure":
+        return str(payload.get("error") or "tool call failed"), True
+    return tool_response_text(payload.get("tool_response"))
+
+
+def _finish_statement(event: str, payload: dict, statement_id, options: HookOptions, state: _State) -> dict | None:
+    """A poll of a running Databricks statement: log the query once the statement finishes."""
+    entry = state.statements.get(statement_id) if isinstance(statement_id, str) else None
+    if entry is None:
+        return None
+    started = datetime.fromtimestamp(entry["started"], UTC)
+    call = ToolCall(
+        call_id=entry["call_id"],
+        tool=entry["tool"],
+        kind=QUERY,
+        session_id=entry.get("session_id"),
+        thread=entry.get("thread"),
+        sql=entry.get("sql"),
+        dialect=entry.get("dialect") or "databricks",
+        params=entry.get("params") or {},
+        started_at=started,
+        statement_id=statement_id,
+    )
+    text, is_error = _result(event, payload)
+    now = datetime.now(UTC)
+    if not call.apply_result(text, is_error=is_error, ended_at=now):
+        return None
+    call.duration_ms = round((now - started).total_seconds() * 1000)
+    state.statements.pop(statement_id, None)
+    return _log_result(call, {}, text, options, state, is_schema=False)
+
+
+def _log_result(
+    call: ToolCall, tool_input: dict, text: str, options: HookOptions, state: _State, *, is_schema: bool
+) -> dict | None:
     record = to_audit_record(call)
     record.details["source"] = "hook"
     record.details["agent"] = options.agent
     record.details["duration_ms"] = call.duration_ms
     JSONLAuditSink(options.audit_log).write(record)
 
-    output = _learn(call, tool_input, text, options) if (options.guard or is_schema) else None
+    statement = parse_statement(text) if call.kind == QUERY else None
+    learned = statement.text if statement else text  # a Databricks result as columns and row count
+    output = _learn(call, tool_input, learned, options) if (options.guard or is_schema) else None
     if state.dirty:
         state.save(options.state_path)
     return output
@@ -309,6 +365,7 @@ def _pre(payload: dict, tool_input: dict, spec, options: HookOptions, state: _St
         sql,
         cache,
         dialect=spec.dialect,
+        read_only=spec.read_only,
         max_rows=None if objects else options.max_rows,
         tool_row_limit=int(row_limit) if isinstance(row_limit, int | float | str) and str(row_limit).isdigit() else None,
         require_schema=options.require_schema,
@@ -420,16 +477,21 @@ def _thread(payload: dict) -> str | None:
 
 
 class _State:
-    """Small per-machine state: call start times and recently denied queries."""
+    """Small per-machine state: call start times, recently denied queries and running statements."""
 
-    def __init__(self, starts: dict | None = None, denied: dict | None = None) -> None:
+    def __init__(self, starts: dict | None = None, denied: dict | None = None, statements: dict | None = None) -> None:
         self.starts: dict[str, float] = starts or {}
         self.denied: dict[str, float] = denied or {}
-        self._snapshot = json.dumps([self.starts, self.denied], sort_keys=True)
+        # Databricks statements still running when their tool returned, by statement id.
+        self.statements: dict[str, dict] = statements or {}
+        self._snapshot = self._dump()
+
+    def _dump(self) -> str:
+        return json.dumps([self.starts, self.denied, self.statements], sort_keys=True, default=str)
 
     @property
     def dirty(self) -> bool:
-        return json.dumps([self.starts, self.denied], sort_keys=True) != self._snapshot
+        return self._dump() != self._snapshot
 
     @classmethod
     def load(cls, path: Path) -> _State:
@@ -439,13 +501,19 @@ class _State:
             return cls()
         cutoff = time.time() - _STATE_TTL_SECONDS
         fresh = lambda d: {k: v for k, v in (d or {}).items() if isinstance(v, int | float) and v > cutoff}
-        return cls(fresh(raw.get("starts")), fresh(raw.get("denied")))
+        statements = {
+            k: v
+            for k, v in (raw.get("statements") or {}).items()
+            if isinstance(v, dict) and isinstance(v.get("t"), int | float) and v["t"] > cutoff
+            and isinstance(v.get("started"), int | float) and v.get("call_id")
+        }
+        return cls(fresh(raw.get("starts")), fresh(raw.get("denied")), statements)
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".hook-state-", suffix=".json")
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"starts": self.starts, "denied": self.denied}, handle)
+            json.dump({"starts": self.starts, "denied": self.denied, "statements": self.statements}, handle, default=str)
         os.replace(tmp, path)
 
 

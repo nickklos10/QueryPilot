@@ -46,6 +46,8 @@ The four quick fixes shipped with this document:
 
 While building the corpus, a second gap turned up: the read-only check skipped set operations. A write inside a `UNION` branch (`SELECT 1 UNION ALL (WITH d AS (DELETE ...) SELECT ...)`, or `SELECT ... INTO` in a branch) passed validation. Postgres's read-only transaction still refused it. It is fixed and in the corpus.
 
+Ask 1 shipped next. `mcp-config codex` and `hooks install --agent codex` came first. A Databricks SQL MCP profile followed (`execute_sql`, `execute_sql_read_only`, `poll_sql_result`, with writes denied through `execute_sql`), along with an offline demo of the same session in both agents (`examples/08_cross_agent.py`, [docs/cross-agent.md](../cross-agent.md)). Still open: a test against a live Databricks workspace.
+
 The table above describes the code before these fixes.
 
 ### Suggested order

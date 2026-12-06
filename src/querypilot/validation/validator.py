@@ -126,13 +126,13 @@ class SQLValidator:
                 )
             )
 
-        non_readonly_operation = _non_readonly_operation(expression)
+        write_operation = non_readonly_operation(expression)
         # Every query shape, set operations included: a write in one UNION branch's CTE
         # is as much a write as one in a plain SELECT.
-        if is_query and non_readonly_operation is not None:
+        if is_query and write_operation is not None:
             readonly = False
             operation_error = (
-                f"SQL contains a non-read-only operation: {non_readonly_operation}"
+                f"SQL contains a non-read-only operation: {write_operation}"
             )
             errors.append(operation_error)
             blocked_reason = blocked_reason or operation_error
@@ -208,7 +208,7 @@ class SQLValidator:
             )
 
         analysis = _QueryAnalysis()
-        if is_query and non_readonly_operation is None:
+        if is_query and write_operation is None:
             try:
                 analysis = _analyze_query(expression, schema, self.config.access_policy)
             # sqlglot raises several error types on unusual trees; any failure fails closed.
@@ -434,7 +434,8 @@ class SQLValidator:
         )
 
 
-def _non_readonly_operation(expression: exp.Expression) -> str | None:
+def non_readonly_operation(expression: exp.Expression) -> str | None:
+    """The first write, DDL or locking operation inside a query, or None."""
     blocked_types = (
         exp.Alter,
         exp.Command,

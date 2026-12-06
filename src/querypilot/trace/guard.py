@@ -36,7 +36,7 @@ from querypilot.trace.schema_cache import (
     table_refs,
 )
 from querypilot.validation.feedback import repair_hints
-from querypilot.validation.validator import SQLValidator
+from querypilot.validation.validator import SQLValidator, non_readonly_operation
 
 ALLOW = "allow"
 DENY = "deny"
@@ -77,11 +77,39 @@ class GuardDecision:
         return self.action == DENY
 
 
+# Statements a read-only check lets through besides queries.
+_READ_COMMANDS = frozenset({"SHOW", "DESCRIBE", "DESC"})
+
+
+def read_only_problem(sql: str, dialect: str) -> str | None:
+    """Why ``sql`` is not a single read-only statement, or None when it is.
+
+    For tools that can also write. Anything QueryPilot cannot parse counts as a
+    problem: the check fails closed.
+    """
+    try:
+        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+    except (sqlglot.errors.SqlglotError, ValueError):
+        return "QueryPilot could not parse it, so it can't confirm the statement only reads"
+    if len(statements) != 1:
+        return "it is more than one statement" if statements else "it is empty"
+    statement = statements[0]
+    if isinstance(statement, exp.Describe) or type(statement).__name__ == "Show":
+        return None
+    if isinstance(statement, exp.Command):
+        return None if statement.name.upper() in _READ_COMMANDS else f"it runs {statement.name.upper()}"
+    if not isinstance(statement, exp.Select | exp.Union | exp.Intersect | exp.Except):
+        return f"it runs {type(statement).__name__.upper()}"
+    operation = non_readonly_operation(statement)
+    return f"it contains {operation}" if operation else None
+
+
 def guard_sql(
     sql: str,
     cache: SchemaCache,
     *,
     dialect: str = "spark",
+    read_only: bool = False,
     max_rows: int | None = None,
     tool_row_limit: int | None = None,
     require_schema: bool = False,
@@ -91,6 +119,19 @@ def guard_sql(
     refetch_after: float = REFETCH_AFTER_SECONDS,
 ) -> GuardDecision:
     stripped = sql.strip().rstrip(";").strip()
+    if read_only:
+        problem = read_only_problem(stripped, dialect)
+        if problem:
+            return GuardDecision(
+                action=DENY,
+                rule="read_only",
+                reason=_message(
+                    [
+                        (f"This tool can write data, so only one read-only statement (SELECT, SHOW or "
+                        f"DESCRIBE) may go through it, and {problem}.")
+                    ]
+                ),
+            )
     try:
         expression = sqlglot.parse_one(stripped, read=dialect)
     except (sqlglot.errors.SqlglotError, ValueError):
@@ -373,6 +414,8 @@ def _aliases(datasets: dict[str, CachedDataset | None]) -> dict[str, str]:
     used: set[str] = set()
     for name, dataset in datasets.items():
         base = dataset.display_name if dataset else name
+        if not base.startswith("ri.") and "." in base:
+            base = base.rsplit(".", 1)[-1].strip("`")  # catalog.schema.table -> table
         alias = re.sub(r"\W+", "_", base).strip("_") or "dataset"
         if alias[0].isdigit():
             alias = f"d_{alias}"
