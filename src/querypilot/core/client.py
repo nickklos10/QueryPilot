@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ from querypilot.audit import (
     InMemoryAuditSink,
     QueryAuditRecord,
 )
-from querypilot.connectors.base import BaseConnector
+from querypilot.connectors.base import BaseConnector, connection_label
 from querypilot.connectors.registry import (
     create_connector,
     dialect_from_url,
@@ -43,6 +44,7 @@ from querypilot.core.types import (
     QueryExample,
     QueryPilotAnswer,
     QueryResult,
+    ResultSource,
     SchemaMatch,
     TableSchema,
     ValidationResult,
@@ -168,6 +170,7 @@ class QueryPilot:
         sample_values: int = 0,
         schema_token_budget: int = 6000,
         result_checks: bool = True,
+        schema_refresh_after_seconds: float = 60.0,
         engine_kwargs: dict[str, Any] | None = None,
         verified: VerifiedStore | str | Path | None = None,
         verified_examples: int = 0,
@@ -194,6 +197,10 @@ class QueryPilot:
         or off: a result with an all-NULL column, duplicate rows where the
         question asks for one per item, or join fan-out gets one review.
 
+        ``schema_refresh_after_seconds``: a query naming a table or column the
+        cached schema lacks re-reads the schema once it is at least this old,
+        then is validated again (0: never).
+
         ``identities`` (an ``IdentityRegistry``) maps callers to access policies;
         ``identity`` is who this client acts for (see ``as_user``).
 
@@ -216,6 +223,7 @@ class QueryPilot:
             sample_values=sample_values,
             schema_token_budget=schema_token_budget,
             result_checks=result_checks,
+            schema_refresh_after_seconds=schema_refresh_after_seconds,
             safety_policy=safety_policy or SafetyPolicy(),
             access_policy=access_policy or AccessPolicy(),
             cost_guard=CostGuardSettings.model_validate(cost_guard or {}),
@@ -271,6 +279,7 @@ class QueryPilot:
                     cache.schema = enrich_schema(
                         self._schema_connector.get_schema(), self._base_config
                     )
+                    cache.loaded_at = datetime.now(UTC)
                 schema = cache.schema
         return schema
 
@@ -416,8 +425,52 @@ class QueryPilot:
         )
         return generated
 
-    def validate_sql(self, sql: str) -> ValidationResult:
+    def _validate(self, sql: str) -> ValidationResult:
+        """Validate ``sql``; re-read a stale schema first when it lacks a name in the query.
+
+        A table or column added since the schema was read would otherwise be
+        rejected until someone calls ``refresh_schema``. Only a rejection made
+        of unknown names triggers it, and only when the cached schema is older
+        than ``schema_refresh_after_seconds``, so a misspelling costs at most one
+        re-read per window.
+        """
         validation = self.validator.validate(sql, self.get_schema())
+        if validation.valid or not _only_unknown_names(validation.errors):
+            return validation
+        after = self.config.schema_refresh_after_seconds
+        loaded = self._schema_cache.loaded_at
+        if not after or loaded is None or (datetime.now(UTC) - loaded).total_seconds() < after:
+            return validation
+        cache = self._schema_cache
+        try:
+            # Read first, then swap: a failed read keeps the cached schema.
+            schema = enrich_schema(self._schema_connector.get_schema(), self._base_config)
+        except Exception:  # noqa: BLE001 - keep the first decision if the database can't be read
+            with cache.lock:
+                cache.loaded_at = datetime.now(UTC)  # and wait a window before trying again
+            return validation
+        with cache.lock:
+            cache.schema, cache.loaded_at = schema, datetime.now(UTC)
+            cache.row_counts.clear()
+        clear_sample_cache(self.connector)
+        retried = self.validator.validate(sql, schema)
+        retried.schema_refreshed = True
+        return retried
+
+    def _source(self, validation: ValidationResult) -> ResultSource:
+        """Where a result comes from: the connection that ran it, its tables, the schema's age."""
+        engine, database = connection_label(getattr(self.connector, "database_url", None))
+        return ResultSource(
+            engine=engine or getattr(self.connector, "backend", None),
+            database=database,
+            dialect=self.config.dialect,
+            tables=list(validation.tables),
+            schema_loaded_at=self._schema_cache.loaded_at,
+            schema_refreshed=validation.schema_refreshed,
+        )
+
+    def validate_sql(self, sql: str) -> ValidationResult:
+        validation = self._validate(sql)
         record = self._write_audit_record(
             operation="validate_sql",
             sql=sql,
@@ -431,7 +484,7 @@ class QueryPilot:
         return validation
 
     def execute_sql(self, sql: str) -> QueryResult:
-        validation = self.validator.validate(sql, self.get_schema())
+        validation = self._validate(sql)
         if not validation.valid or validation.rewritten_sql is None:
             details = "; ".join(validation.errors) or "unknown validation error"
             self._write_audit_record(
@@ -553,6 +606,7 @@ class QueryPilot:
             vote=run.vote,
             bytes_scanned=result.bytes_scanned,
             warehouse_cost_usd=result.warehouse_cost_usd,
+            source=result.source,
         )
 
     def _generate_and_run(self, question: str) -> _GenerationRun:
@@ -995,6 +1049,7 @@ class QueryPilot:
                 result.rows = result.rows[:cap]
                 result.row_count = cap
                 result.truncated = True
+        result.source = self._source(validation)
         connector = self.connector
         processed, billed = connector.scanned_bytes() if isinstance(connector, BaseConnector) else (None, None)
         return attach_cost(
@@ -1175,6 +1230,8 @@ class _SchemaCache:
         self.schema: DatabaseSchema | None = None
         # Table row counts for the fan-out check (execution.shape), keyed by the table as queried.
         self.row_counts: dict[tuple[str, str], int | None] = {}
+        # When ``schema`` was read from the database.
+        self.loaded_at: datetime | None = None
         self.lock = threading.Lock()
 
 
@@ -1267,6 +1324,14 @@ def _prefer(current: _Answer | None, candidate: _Answer) -> _Answer:
     if current is not None and candidate[2].row_count == 0 and current[2].row_count > 0:
         return current
     return candidate
+
+
+# Validation errors a newer schema could clear: names the cached schema doesn't have.
+_UNKNOWN_NAME_ERRORS = ("Unknown table:", "Unknown column:", "Unknown table qualifier:")
+
+
+def _only_unknown_names(errors: list[str]) -> bool:
+    return bool(errors) and all(error.startswith(_UNKNOWN_NAME_ERRORS) for error in errors)
 
 
 def _tier_fields(run: _GenerationRun) -> dict[str, Any]:

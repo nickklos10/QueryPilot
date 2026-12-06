@@ -89,13 +89,17 @@ Every integration exposes the same small toolset. Results are compact JSON, and 
 
 In `ask`, an upstream failure stops the repair loop instead of asking the model to "fix" SQL that was fine. The FastAPI server answers it with 503.
 
+Every result also says where it came from. `source` holds the engine, the database, the tables read, when the schema it was checked against was read, and whether that schema was just refreshed. It leaves out hosts, users, passwords and URL options. The Python API (`QueryResult.source`, `QueryPilotAnswer.source`) and the FastAPI server return the same block.
+
+A query that names a table or column the cached schema doesn't have is not rejected straight away. If the cache is older than `schema_refresh_after_seconds` (default 60), QueryPilot re-reads the schema and validates the query again, so a column added this morning works without a restart or `refresh_schema()`. A misspelling costs at most one re-read per window. Policy rejections (blocked tables, writes) never trigger one. Set `schema_refresh_after_seconds: 0` to turn it off.
+
 | Tool | What it does |
 |---|---|
 | `list_tables` | Tables and views the policy allows, with comments |
 | `describe_table` | Columns, types, keys, comments and sample values for the named tables |
 | `search_schema` | Finds tables and columns relevant to a question |
 | `validate_sql` | Checks SQL and returns the rewritten form, errors and "did you mean" hints |
-| `run_sql` | Validates and runs SQL, returning rows with an exact `truncated` flag: QueryPilot fetches one row past `max_rows`, so `truncated` means more rows matched |
+| `run_sql` | Validates and runs SQL, returning rows, `source`, and an exact `truncated` flag: QueryPilot fetches one row past `max_rows`, so `truncated` means more rows matched |
 | `ask_database` | Natural language → validated SQL → rows (only when an LLM generator is configured) |
 
 **MCP** (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf):

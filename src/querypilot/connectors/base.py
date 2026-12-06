@@ -107,3 +107,30 @@ _END = object()
 def _bound(params: Mapping[str, Any] | None) -> tuple[dict[str, Any], ...]:
     """Extra ``Connection.execute`` arguments: the bind parameters, when there are any."""
     return (dict(params),) if params else ()
+
+
+def connection_label(database_url: str | None) -> tuple[str | None, str | None]:
+    """The engine and database named by a connection URL, for showing where a result came from.
+
+    Nothing else from the URL: no host, user, password or options, which can
+    carry tokens. A SQLite file is named by its file name.
+    """
+    if not database_url:
+        return None, None
+    from pathlib import PurePath
+
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    try:
+        url = make_url(str(database_url))
+    except (ArgumentError, ValueError):
+        return None, None
+    engine = url.get_backend_name()
+    database = url.database or None
+    if engine in {"sqlite", "duckdb"} and database and database != ":memory:":
+        database = PurePath(database).name
+    elif engine == "databricks" and not database:
+        catalog = url.query.get("catalog")
+        database = catalog if isinstance(catalog, str) else None
+    return engine, database

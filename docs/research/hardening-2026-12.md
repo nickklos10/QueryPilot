@@ -48,6 +48,8 @@ While building the corpus, a second gap turned up: the read-only check skipped s
 
 Ask 1 shipped next. `mcp-config codex` and `hooks install --agent codex` came first. A Databricks SQL MCP profile followed (`execute_sql`, `execute_sql_read_only`, `poll_sql_result`, with writes denied through `execute_sql`), along with an offline demo of the same session in both agents (`examples/08_cross_agent.py`, [docs/cross-agent.md](../cross-agent.md)). Still open: a test against a live Databricks workspace.
 
+Ask 2 followed. Every result carries `source` (engine, database, tables, schema age, refreshed or not), and a stale schema is re-read before a query is rejected for an unknown table or column (`schema_refresh_after_seconds`). With R5 and R8 that covers the ask. The rest of R13 (trust tiers, quarantining verified queries when the schema drifts) is still open.
+
 The table above describes the code before these fixes.
 
 ### Suggested order

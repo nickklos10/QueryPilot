@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -238,6 +239,8 @@ class ValidationResult(BaseModel):
     # more than the cap, so a result that reaches the cap is known to be cut, not
     # guessed. Not part of the public result.
     fetch_sql: str | None = Field(default=None, exclude=True, repr=False)
+    # True when the cached schema lacked a name in the query and was re-read before deciding.
+    schema_refreshed: bool = False
 
 
 class ScanEstimate(BaseModel):
@@ -259,6 +262,23 @@ class ScanEstimate(BaseModel):
     partition_columns: dict[str, list[str]] = Field(default_factory=dict)
 
 
+class ResultSource(BaseModel):
+    """Where a result came from: the database, the tables read and the schema checked against.
+
+    Hosts, users, passwords and URL options are left out: this goes to agents.
+    """
+
+    engine: str | None = None
+    # The database (catalog, or a SQLite file's name) the query ran in, when the URL names one.
+    database: str | None = None
+    dialect: str
+    tables: list[str] = Field(default_factory=list)
+    # When the schema the query was validated against was read from the database.
+    schema_loaded_at: datetime | None = None
+    # True when the cached schema lacked a name in the query and was re-read first.
+    schema_refreshed: bool = False
+
+
 class QueryResult(BaseModel):
     audit_id: str | None = None
     sql: str
@@ -274,6 +294,7 @@ class QueryResult(BaseModel):
     bytes_scanned: int | None = None
     warehouse_cost_usd: float | None = None
     scan: ScanEstimate | None = None
+    source: ResultSource | None = None
 
 
 class QueryPilotAnswer(BaseModel):
@@ -305,3 +326,4 @@ class QueryPilotAnswer(BaseModel):
     # Bytes the query scanned and its estimated warehouse cost (``cost_guard``), if known.
     bytes_scanned: int | None = None
     warehouse_cost_usd: float | None = None
+    source: ResultSource | None = None
