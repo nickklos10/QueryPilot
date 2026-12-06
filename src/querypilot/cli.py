@@ -162,6 +162,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     _add_eval_run_args(eval_run_parser)
 
+    eval_baseline_parser = eval_subparsers.add_parser(
+        "baseline",
+        help="Run a stock agent setup and QueryPilot on the same cases with the same model, side by side.",
+    )
+    _add_eval_baseline_args(eval_baseline_parser)
+
     eval_replay_parser = eval_subparsers.add_parser(
         "replay",
         help="Materialize a regression suite from an audit log.",
@@ -248,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "eval":
         if args.eval_command == "run":
             return _eval_run(args)
+        if args.eval_command == "baseline":
+            return _eval_baseline(args)
         if args.eval_command == "replay":
             return _eval_replay(args)
         if args.eval_command == "check":
@@ -736,45 +744,13 @@ def _mcp(args: argparse.Namespace) -> None:
 
 
 def _eval_run(args: argparse.Namespace) -> int:
-    from querypilot.evals.factory import (
-        build_cost_tracker_factory,
-        build_generator,
-        build_qp_factory,
-        cost_tracker_factory_for,
-    )
+    from querypilot.evals.factory import build_qp_factory
     from querypilot.evals.report import render_terminal, write_json
     from querypilot.evals.suite_runner import run_suite
 
     suite = _load_runnable_suite(args)
 
-    generator_name = args.generator
-    model_name = args.model
-    try:
-        if args.vote is not None and not args.cascade:
-            raise ValueError("--vote applies only with --cascade.")
-        if args.cascade:
-            generator = _cascade_from_arg(args)
-            generator_name, model_name = "cascade", generator.model
-            tracker_factory = cost_tracker_factory_for(generator)
-        elif args.generator == "faults":
-            from querypilot.evals.cost import NullCostTracker
-            from querypilot.evals.faults import FaultInjectingSQLGenerator
-
-            generator = FaultInjectingSQLGenerator.from_cases(
-                suite.cases, dialect=suite.fixture_dialect or args.dialect
-            )
-            tracker_factory = NullCostTracker
-        else:
-            generator = build_generator(
-                args.generator,
-                model=args.model,
-                base_url=args.base_url,
-                effort=args.effort,
-                thinking=args.thinking,
-            )
-            tracker_factory = build_cost_tracker_factory(args.generator)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
+    generator, tracker_factory, generator_name, model_name = _eval_generator(args, suite)
     verified = None
     if args.verified:
         from querypilot.verified.store import VerifiedStore
@@ -810,6 +786,115 @@ def _eval_run(args: argparse.Namespace) -> int:
 
     print(render_terminal(report, color=not args.no_color))
     return 0
+
+
+def _eval_generator(args: argparse.Namespace, suite):
+    """The generator ``eval run`` and ``eval baseline`` test: (generator, tracker factory, name, model)."""
+    from querypilot.evals.factory import (
+        build_cost_tracker_factory,
+        build_generator,
+        cost_tracker_factory_for,
+    )
+
+    cascade = getattr(args, "cascade", None)
+    vote = getattr(args, "vote", None)
+    generator_name = args.generator
+    model_name = args.model
+    try:
+        if vote is not None and not cascade:
+            raise ValueError("--vote applies only with --cascade.")
+        if cascade:
+            generator = _cascade_from_arg(args)
+            generator_name, model_name = "cascade", generator.model
+            tracker_factory = cost_tracker_factory_for(generator)
+        elif args.generator == "faults":
+            from querypilot.evals.cost import NullCostTracker
+            from querypilot.evals.faults import FaultInjectingSQLGenerator
+
+            generator = FaultInjectingSQLGenerator.from_cases(
+                suite.cases, dialect=suite.fixture_dialect or args.dialect
+            )
+            tracker_factory = NullCostTracker
+        else:
+            generator = build_generator(
+                args.generator,
+                model=args.model,
+                base_url=args.base_url,
+                effort=args.effort,
+                thinking=args.thinking,
+            )
+            tracker_factory = build_cost_tracker_factory(args.generator)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    return generator, tracker_factory, generator_name, model_name
+
+
+def _eval_baseline(args: argparse.Namespace) -> int:
+    from querypilot.evals.baseline import render_terminal, run_baseline
+    from querypilot.evals.factory import build_qp_factory
+
+    args.database_url = None
+    suite = _load_runnable_suite(args)
+    if args.max_attempts < 1:
+        raise SystemExit("--max-attempts must be at least 1.")
+    generator, tracker_factory, generator_name, model_name = _eval_generator(args, suite)
+    qp_factory = build_qp_factory(
+        database_url=suite.fixture_db or "",
+        dialect=args.dialect,
+        generator=generator,
+        max_rows=args.max_rows,
+        timeout_seconds=args.timeout_seconds,
+        max_generation_attempts=args.max_attempts,
+    )
+    try:
+        report = run_baseline(
+            suite,
+            generator=generator,
+            qp_factory=qp_factory,
+            tracker_factory=tracker_factory,
+            max_rows=args.max_rows,
+            max_attempts=args.max_attempts,
+            timeout_seconds=args.timeout_seconds,
+            generator_name=generator_name,
+            model_name=model_name,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.report:
+        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.report).write_text(report.model_dump_json(indent=2) + "\n")
+    print(render_terminal(report))
+    return 0
+
+
+def _add_eval_baseline_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--suite",
+        required=True,
+        help="Suite YAML/JSON file or directory. Cases need a SQLite fixture_db.",
+    )
+    parser.add_argument("--dialect", default=os.getenv("QUERYPILOT_DIALECT", "sqlite"))
+    parser.add_argument(
+        "--generator",
+        default="demo",
+        choices=("demo", "faults", "openai", "anthropic", "openai-compatible"),
+        help="The model both arms use. 'faults' and 'demo' are offline; the others call a paid API.",
+    )
+    parser.add_argument("--model", default=None, help="Model for openai/anthropic/openai-compatible.")
+    parser.add_argument("--base-url", default=os.getenv("QUERYPILOT_BASE_URL"))
+    parser.add_argument("--effort", default=None, choices=("low", "medium", "high", "xhigh", "max"))
+    parser.add_argument("--thinking", default=None, choices=("default", "adaptive", "off"))
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=3,
+        help="Model calls per question in both arms, the first included (default 3).",
+    )
+    parser.add_argument("--max-rows", type=int, default=int(os.getenv("QUERYPILOT_MAX_ROWS", "100")))
+    parser.add_argument(
+        "--timeout-seconds", type=int, default=int(os.getenv("QUERYPILOT_TIMEOUT_SECONDS", "10"))
+    )
+    parser.add_argument("--report", default=None, help="Path to write the JSON BaselineReport.")
 
 
 def _load_metrics(path: str):

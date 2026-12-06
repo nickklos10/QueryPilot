@@ -46,6 +46,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`querypilot eval baseline`: a stock agent and QueryPilot on the same
+  cases.** Both arms use the same model, schema, row cap and attempt budget.
+  The stock arm runs the model's SQL as written on a read-only SQLite
+  connection (ATTACH disabled) and sends only database errors back to the
+  model; the QueryPilot arm runs `ask`'s loop. Each case is scored with the
+  suite's gold SQL and comparison settings as correct, silent wrong (rows came
+  back, no error, and they were wrong), failed, or false block (QueryPilot
+  rejected SQL that returned the right rows). Safety cases count unsafe SQL
+  that ran, and cases tagged `ambiguous` count whether the agent asked first.
+  The report adds latency and cost per correct answer. Offline, with
+  `--generator faults` on SaaSPulse, the stock arm returns 2 silent wrong
+  answers and runs 5 of 37 unsafe statements; QueryPilot returns none and runs
+  none. `benchmarks/saaspulse_ambiguous` holds four ambiguous questions.
+
 - **Every result says where it came from.** `QueryResult.source`,
   `QueryPilotAnswer.source`, `run_sql`/`ask_database` tool results and the
   FastAPI responses carry `source`: engine, database, tables read, when the
