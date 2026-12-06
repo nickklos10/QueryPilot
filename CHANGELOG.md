@@ -55,6 +55,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failed calls are logged from PostToolUse. Codex runs the hooks only after you
   trust them in `/hooks`. Audit records now say which agent made the call
   (`details.agent`).
+- **Databricks SQL MCP in `trace` and `hooks`.** `execute_sql` and
+  `execute_sql_read_only` on any MCP server whose name contains `databricks`
+  are mapped by default (Databricks SQL, `query` input). A statement that is
+  still running is logged once its `poll_sql_result` returns, under the
+  original call, with the engine's error class or the columns and row count.
+  With `--guard`, `execute_sql` can't run writes: Databricks allows them
+  unless `disallow_writes` is set, so the guard lets one read-only statement
+  through. Qualified table names read as their table in guard messages
+  (`invoices`, not `main_sales_invoices`).
+- **One workflow, two agents.** `examples/08_cross_agent.py` replays a
+  Databricks SQL session through the hooks as Claude Code and as Codex and
+  shows the same decisions. `docs/cross-agent.md` is the walkthrough for
+  Databricks and Foundry in both agents.
 
 ## [0.2.0] - 2026-12-05
 

@@ -25,6 +25,7 @@ from querypilot.trace.classify import (
     classify_output,
     result_header,
 )
+from querypilot.trace.databricks import parse_statement
 from querypilot.trace.schema_cache import CachedDataset, parse_schema_result
 from querypilot.trace.tools import ToolRegistry
 
@@ -68,6 +69,8 @@ class ToolCall:
     # What the query scanned and its warehouse cost, where the tool reported them.
     bytes_scanned: int | None = None
     warehouse_cost_usd: float | None = None
+    # A Databricks SQL statement still running when its tool returned; a poll finishes it.
+    statement_id: str | None = None
 
     @property
     def latency_s(self) -> float | None:
@@ -81,21 +84,30 @@ class ToolCall:
     def ran(self) -> bool:
         return self.status not in (DENIED, BLOCKED)
 
-    def apply_result(self, text: str, *, is_error: bool, ended_at: datetime | None) -> None:
+    def apply_result(self, text: str, *, is_error: bool, ended_at: datetime | None) -> bool:
+        """Record the call's result; False when it is a statement that is still running."""
+        chars = len(text)
+        statement = parse_statement(text) if self.kind == QUERY and not is_error else None
+        if statement is not None:
+            self.statement_id = statement.statement_id or self.statement_id
+            if statement.pending:
+                return False
+            text, is_error = statement.text, statement.is_error
         self.ended_at = ended_at
         self.is_error = is_error
-        self.result_chars = len(text)
+        self.result_chars = chars
         self.output = text[:_KEPT_OUTPUT]
         if self.kind == SCHEMA:
             self.dataset = None if is_error else parse_schema_result(text)
             self.status = OK if self.dataset else ("error" if is_error else OK)
-            return
+            return True
         outcome = classify_output(text, is_error=is_error)
         self.status, self.error_class = outcome.status, outcome.error_class
         self.row_count, self.spilled = outcome.row_count, outcome.spilled
         if outcome.status == OK:
             self.header = result_header(text[:20000])
             self.bytes_scanned, self.warehouse_cost_usd = scan_stats(text)
+        return True
 
 
 def scan_stats(text: str) -> tuple[int | None, float | None]:
@@ -146,6 +158,9 @@ def load_calls(paths: Iterable[str | Path], registry: ToolRegistry | None = None
 
 def read_transcript(path: Path, registry: ToolRegistry) -> list[ToolCall]:
     pending: dict[str, ToolCall] = {}
+    # Databricks statements still running, by statement id, and the polls asking about them.
+    running: dict[str, ToolCall] = {}
+    polls: dict[str, str] = {}
     out: list[ToolCall] = []
     question: str | None = None
     sequence = 0
@@ -181,6 +196,11 @@ def read_transcript(path: Path, registry: ToolRegistry) -> list[ToolCall]:
                     question = _prompt_text(block.get("text")) or question
                 elif kind == "tool_use":
                     call = _call_from_tool_use(block, registry)
+                    poll_field = registry.poll_field(block.get("name") or "") if call is None else None
+                    if poll_field:
+                        statement_id = (block.get("input") or {}).get(poll_field)
+                        if isinstance(statement_id, str) and statement_id in running:
+                            polls[str(block.get("id"))] = statement_id
                     if call is None:
                         continue
                     sequence += 1
@@ -192,13 +212,20 @@ def read_transcript(path: Path, registry: ToolRegistry) -> list[ToolCall]:
                     pending[call.call_id] = call
                     out.append(call)
                 elif kind == "tool_result":
-                    call = pending.pop(block.get("tool_use_id"), None)
-                    if call is not None:
-                        call.apply_result(
-                            result_text(block.get("content")),
-                            is_error=bool(block.get("is_error")),
-                            ended_at=timestamp,
-                        )
+                    use_id = block.get("tool_use_id")
+                    statement_id = polls.pop(use_id, None)
+                    call = running.get(statement_id) if statement_id else pending.pop(use_id, None)
+                    if call is None:
+                        continue
+                    finished = call.apply_result(
+                        result_text(block.get("content")),
+                        is_error=bool(block.get("is_error")),
+                        ended_at=timestamp,
+                    )
+                    if not finished and call.statement_id:
+                        running[call.statement_id] = call
+                    elif statement_id:
+                        running.pop(statement_id, None)
     return out
 
 

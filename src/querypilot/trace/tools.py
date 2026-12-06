@@ -11,6 +11,12 @@ dialect), and ``query_ontology_objects``, which takes an object type and
 property ids rather than SQL: the guard reads it as ``SELECT <properties> FROM
 <object type>``. Schemas come from ``get_foundry_dataset_schema`` (datasets) and
 ``view_foundry_object_type`` (object types).
+
+Also built in: the Databricks SQL MCP server's ``execute_sql`` and
+``execute_sql_read_only`` (Databricks SQL, ``query`` input) on any MCP server
+whose name contains ``databricks``. ``execute_sql`` can write, so the guard lets
+only a single read-only statement through it. Its statements finish
+asynchronously; ``poll_sql_result`` calls carry the result back to the query.
 """
 from __future__ import annotations
 
@@ -24,6 +30,10 @@ ONTOLOGY_SQL_TOOL = "mcp__palantir-mcp__query_ontology_using_sql"
 ONTOLOGY_MCP_SQL_TOOL = "mcp__*__ontology-sql"
 ONTOLOGY_OBJECTS_TOOL = "mcp__palantir-mcp__query_ontology_objects"
 OBJECT_TYPE_SCHEMA_TOOL = "mcp__palantir-mcp__view_foundry_object_type"
+# Databricks SQL MCP (system.ai.dbsql or /api/2.0/mcp/sql), on a server the user names.
+DATABRICKS_SQL_TOOL = "mcp__*databricks*__execute_sql"
+DATABRICKS_READ_ONLY_SQL_TOOL = "mcp__*databricks*__execute_sql_read_only"
+DATABRICKS_POLL_TOOL = "mcp__*databricks*__poll_sql_result"
 
 # How a query tool's input holds the query: SQL text, or an object type and
 # property ids (query_ontology_objects), read as SELECT <properties> FROM <type>.
@@ -39,6 +49,8 @@ class QueryToolSpec:
     # Input field that caps returned rows, when the tool has one.
     row_limit_field: str | None = None
     input_kind: str = SQL_INPUT
+    # The tool can also write: with the guard on, only one read-only statement goes through.
+    read_only: bool = False
 
     def matches(self, tool_name: str) -> bool:
         return fnmatch.fnmatchcase(tool_name, self.name)
@@ -74,7 +86,11 @@ DEFAULT_QUERY_TOOLS: tuple[QueryToolSpec, ...] = (
     QueryToolSpec(ONTOLOGY_SQL_TOOL, "sqlQuery", "foundry", row_limit_field="rowLimit"),
     QueryToolSpec(ONTOLOGY_MCP_SQL_TOOL, "sqlQuery", "foundry"),
     QueryToolSpec(ONTOLOGY_OBJECTS_TOOL, "objectTypeId", "foundry", input_kind=OBJECTS_INPUT),
+    QueryToolSpec(DATABRICKS_SQL_TOOL, "query", "databricks", read_only=True),
+    QueryToolSpec(DATABRICKS_READ_ONLY_SQL_TOOL, "query", "databricks"),
 )
+# Tools that finish a query another call started: name -> the input field with the statement id.
+DEFAULT_POLL_TOOLS: tuple[tuple[str, str], ...] = ((DATABRICKS_POLL_TOOL, "statement_id"),)
 DEFAULT_SCHEMA_TOOLS: tuple[SchemaToolSpec, ...] = (
     SchemaToolSpec(FOUNDRY_SCHEMA_TOOL),
     SchemaToolSpec(OBJECT_TYPE_SCHEMA_TOOL, format="object_type"),
@@ -105,8 +121,13 @@ class ToolRegistry:
     def schema_spec(self, tool_name: str) -> SchemaToolSpec | None:
         return next((spec for spec in self.schema_tools if spec.matches(tool_name)), None)
 
+    def poll_field(self, tool_name: str) -> str | None:
+        """The statement-id input field when the tool polls a query another call started."""
+        return next((field for name, field in DEFAULT_POLL_TOOLS if fnmatch.fnmatchcase(tool_name, name)), None)
+
     def tool_names(self) -> list[str]:
-        return [spec.name for spec in (*self.query_tools, *self.schema_tools)]
+        polls = [name for name, _ in DEFAULT_POLL_TOOLS]
+        return [spec.name for spec in (*self.query_tools, *self.schema_tools)] + polls
 
     @classmethod
     def from_args(cls, tools: list[str] | None, *, include_defaults: bool = True) -> ToolRegistry:

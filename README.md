@@ -160,7 +160,7 @@ Driver handshakes, `SET`/`SHOW` of formatting settings, and catalog queries for 
 
 ## Watch the SQL your agent already runs: `querypilot trace` and `hooks`
 
-Some query tools can't sit behind QueryPilot, for example Palantir Foundry's MCP SQL tool. For those, QueryPilot reads what the agent did instead, so the agent doesn't make the same mistake twice: the guard remembers every schema the agent has seen and checks the next query against it, and the doctor turns past failures into hints for the next session. `trace import` pairs every query tool call in Claude Code transcripts with its result. `hooks install` logs new calls live, in Claude Code or, with `--agent codex`, in Codex. `trace doctor` reports the failure rate by class, retry chains, latency and stalls, and says for each problem whether it is best fixed in the tool, the prompt, or the data:
+Some query tools can't sit behind QueryPilot, for example Palantir Foundry's MCP SQL tool or Databricks' managed SQL MCP server. For those, QueryPilot reads what the agent did instead, so the agent doesn't make the same mistake twice: the guard remembers every schema the agent has seen and checks the next query against it, and the doctor turns past failures into hints for the next session. `trace import` pairs every query tool call in Claude Code transcripts with its result. `hooks install` logs new calls live, in Claude Code or, with `--agent codex`, in Codex. `trace doctor` reports the failure rate by class, retry chains, latency and stalls, and says for each problem whether it is best fixed in the tool, the prompt, or the data:
 
 ```bash
 querypilot trace doctor                        # reads ~/.claude/projects
@@ -170,7 +170,7 @@ querypilot hooks install --guard --max-rows 200
 querypilot hooks install --agent codex --guard    # ~/.codex/hooks.json; trust it in Codex's /hooks
 ```
 
-With `--guard`, a PreToolUse hook validates each query against schemas cached from the agent's own schema calls. It denies unknown columns with a "did you mean" reply before the query reaches the warehouse, blocks date arithmetic on DATE columns stored as epoch milliseconds, enforces a row cap, and asks for named columns instead of `SELECT *` on wide datasets. With `FOUNDRY_HOST` and `FOUNDRY_TOKEN` set, it fetches a dataset's schema from Foundry's API before the first query on it, and refetches a cached schema before blocking on it, so a rebuilt dataset never blocks a valid query. Ontology SQL (`query_ontology_using_sql`, the Ontology MCP's `ontology-sql`) and `query_ontology_objects` are checked too, against `view_foundry_object_type` schemas, and the `foundry` dialect sends back functions Ontology SQL rejects, with `IF()` rewritten as `CASE WHEN`. Foundry's tools are mapped by default; map any other with `--tool NAME=SQL_FIELD[:DIALECT]`. Recovered retry chains export to `eval replay` as a regression suite. See [docs/trace.md](docs/trace.md) and the [first Foundry report](docs/trace-doctor-foundry-2026-10-21.md).
+With `--guard`, a PreToolUse hook validates each query against schemas cached from the agent's own schema calls. It denies unknown columns with a "did you mean" reply before the query reaches the warehouse, blocks date arithmetic on DATE columns stored as epoch milliseconds, enforces a row cap, and asks for named columns instead of `SELECT *` on wide datasets. With `FOUNDRY_HOST` and `FOUNDRY_TOKEN` set, it fetches a dataset's schema from Foundry's API before the first query on it, and refetches a cached schema before blocking on it, so a rebuilt dataset never blocks a valid query. Ontology SQL (`query_ontology_using_sql`, the Ontology MCP's `ontology-sql`) and `query_ontology_objects` are checked too, against `view_foundry_object_type` schemas, and the `foundry` dialect sends back functions Ontology SQL rejects, with `IF()` rewritten as `CASE WHEN`. Foundry's tools and the Databricks SQL MCP server's (`execute_sql`, `execute_sql_read_only`, with results that arrive through `poll_sql_result`) are mapped by default. Writes through `execute_sql` are denied. Map any other tool with `--tool NAME=SQL_FIELD[:DIALECT]`. Recovered retry chains export to `eval replay` as a regression suite. The same setup in Claude Code and Codex, with Databricks, is in [docs/cross-agent.md](docs/cross-agent.md). See [docs/trace.md](docs/trace.md) and the [first Foundry report](docs/trace-doctor-foundry-2026-10-21.md).
 
 ## Better SQL from the model
 
@@ -370,6 +370,7 @@ the bundled demo SQLite fixture, so most need no API key:
 | [`05_custom_eval_suite/`](examples/05_custom_eval_suite/) | a custom YAML suite run with `querypilot eval run`/`check` | No |
 | [`06_mcp/`](examples/06_mcp/) | run `querypilot mcp` + a paste-ready Claude MCP config | No |
 | [`07_frameworks.py`](examples/07_frameworks.py) | the same tools in LangChain, OpenAI Agents SDK and Claude Agent SDK | No |
+| [`08_cross_agent.py`](examples/08_cross_agent.py) | one Databricks SQL session guarded the same way in Claude Code and Codex ([walkthrough](docs/cross-agent.md)) | No |
 
 See [`examples/README.md`](examples/README.md) for setup and the full index.
 
@@ -930,4 +931,4 @@ Shipped in 0.2.0:
 
 ## Roadmap
 
-The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers and SSH tunnels, a Databricks walkthrough run in Claude Code and Codex, and filtering the proxy's catalog queries per identity. The hardening plan, with sources, is in [docs/research/hardening-2026-12.md](docs/research/hardening-2026-12.md).
+The ranked roadmap and the evidence behind it are in [docs/roadmap.md](docs/roadmap.md) and [docs/research/developer-needs.md](docs/research/developer-needs.md). Next up: multi-database MCP servers and SSH tunnels, source and refresh-before-reject in results, and filtering the proxy's catalog queries per identity. The hardening plan, with sources, is in [docs/research/hardening-2026-12.md](docs/research/hardening-2026-12.md).

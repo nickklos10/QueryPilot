@@ -46,6 +46,10 @@ Other tools are mapped with `--tool NAME=SQL_FIELD[:DIALECT[:ROW_LIMIT_FIELD]]`,
 | `mcp__palantir-mcp__query_ontology_using_sql` (Ontology SQL) | `sqlQuery` (`rowLimit`) | `foundry` |
 | `mcp__*__ontology-sql` (Ontology MCP) | `sqlQuery` | `foundry` |
 | `mcp__palantir-mcp__query_ontology_objects` | `objectTypeId` + `propertyIds` | `foundry` |
+| `mcp__*databricks*__execute_sql` (Databricks SQL MCP; can write) | `query` | `databricks` |
+| `mcp__*databricks*__execute_sql_read_only` | `query` | `databricks` |
+
+Databricks statements run asynchronously. A query whose tool returns `PENDING` or `RUNNING` is logged once, under its own call id, when a `poll_sql_result` call returns its final state. A failure keeps the engine's error class (`UNRESOLVED_COLUMN`, `TABLE_OR_VIEW_NOT_FOUND`, ...). A success keeps the column names and row count, never the rows. With `--guard`, `execute_sql` gets one read-only statement through (SELECT, SHOW, DESCRIBE): it can write, and Databricks allows writes unless `disallow_writes` is set in `system.ai.dbsql_policy`. Databricks schemas are learned from `SELECT *` results. The walkthrough for both agents is in [cross-agent.md](cross-agent.md).
 
 Schemas come from `get_foundry_dataset_schema` (datasets) and `view_foundry_object_type` (object types) results. `query_ontology_objects` is checked as `SELECT <propertyIds> FROM <objectTypeId>`, so a misspelled property id is caught like a column.
 
